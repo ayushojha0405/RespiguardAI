@@ -1,0 +1,124 @@
+.docs-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.5fr;
+  gap: 30px;
+  align-items: start;
+}
+
+.docs-card {
+  background-color: #ffffff;
+  padding: 30px;
+  border-radius: 12px;
+  box-shadow: 0 4px 15px rgba(0,0,0,0.03);
+  border: 1px solid #e2e8f0;
+  margin-bottom: 30px;
+}
+
+.docs-card h3 {
+  color: #105c70;
+  margin-top: 0;
+  margin-bottom: 15px;
+  font-size: 18px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.docs-list {
+  padding-left: 20px;
+  margin: 0;
+  color: #334155;
+  line-height: 1.8;
+}
+
+.docs-list li {
+  margin-bottom: 12px;
+}
+
+.support-card {
+  background: linear-gradient(135deg, #e9f8fc, #bceaf6);
+  border: 1px solid #1ca6c9;
+}
+
+.support-card p {
+  color: #1e293b;
+  line-height: 1.6;
+  margin-bottom: 20px;
+}
+
+.support-btn {
+  background-color: #105c70;
+  color: white;
+  border: none;
+  padding: 12px 24px;
+  border-radius: 8px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.2s;
+  width: 100%;
+}
+
+.support-btn:hover {
+  background-color: #0b4f5c;
+}
+
+/* FAQ Accordion Styles */
+.faq-container {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.faq-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  transition: all 0.2s ease;
+  background-color: #f8fafc;
+}
+
+.faq-item.active {
+  border-color: #1ca6c9;
+  box-shadow: 0 4px 10px rgba(28, 166, 201, 0.1);
+  background-color: #ffffff;
+}
+
+.faq-question {
+  width: 100%;
+  text-align: left;
+  padding: 18px 20px;
+  font-size: 15px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  color: #1e293b;
+  font-weight: 600;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.arrow {
+  font-size: 18px;
+  color: #1ca6c9;
+  font-weight: 700;
+}
+
+.faq-answer-wrapper {
+  overflow: hidden;
+  transition: max-height 0.3s ease-in-out;
+}
+
+.faq-answer {
+  padding: 0 20px 20px 20px;
+  font-size: 14px;
+  color: #475569;
+  line-height: 1.6;
+}
+
+@media (max-width: 900px) {
+  .docs-grid {
+    grid-template-columns: 1fr;
+  }
+}

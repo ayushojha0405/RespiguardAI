@@ -1,0 +1,50 @@
+# Node.js / React
+node_modules/
+dist/
+build/
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Environment & Secrets
+.env
+.env.local
+flask-backend/.env
+src/loginData.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.pkl
+*.pth
+*.pt
+
+# Virtual environment
+venv/
+.venv/
+
+# Flask server artifacts & datasets
+*.log
+instance/
+*.db
+flask-backend/temp_images/
+flask-backend/vindr_images/images/
+flask-backend/vindr_images/*.zip
+flask-backend/eval_outputs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Editor / Swap files
+.vscode/
+*~
+*.swp
+*.swo

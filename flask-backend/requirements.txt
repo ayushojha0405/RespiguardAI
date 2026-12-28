@@ -1,0 +1,16 @@
+# For NVIDIA RTX 50-series (sm_120) GPU acceleration, install PyTorch with CUDA 12.8 first:
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+
+flask>=3.0.0
+flask-cors>=4.0.0
+flask-sqlalchemy>=3.1.0
+PyJWT>=2.8.0
+torch>=2.7.0
+torchvision>=0.22.0
+torchxrayvision>=1.5.0
+scikit-image>=0.22.0
+numpy>=1.26.0
+opencv-python>=4.9.0
+matplotlib>=3.8.0
+scipy>=1.11.0
+reportlab>=4.0.0

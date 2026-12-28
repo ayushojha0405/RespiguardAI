@@ -1,0 +1,213 @@
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from werkzeug.security import generate_password_hash
+
+# Isolate DB & skip slow CUDA warmup BEFORE importing app
+TMP_DIR = tempfile.mkdtemp(prefix="respiguard_test_")
+os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db")
+os.environ["RESPIGUARD_SECRET_KEY"] = "unit-test-secret"
+os.environ["RESPIGUARD_SKIP_WARMUP"] = "true"
+
+BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, BACKEND_DIR)
+
+# Stub model loader before importing app so API tests run in <1s
+fake_test_mod = mock.MagicMock()
+fake_test_mod.get_model_status.return_value = {
+    "device": "cpu",
+    "deviceName": "MockCPU",
+    "cudaAvailable": False,
+    "loadedModels": ["resnet50", "densenet121"],
+    "defaultMode": "ensemble",
+    "localizationMethod": "Grad-CAM++",
+}
+
+
+def _fake_run_model(image_path, patient_id="Unknown", report_uid=None, model_mode="ensemble", patient_meta=None, output_dir=None):
+    os.makedirs(output_dir, exist_ok=True)
+    ann = os.path.join(output_dir, f"{report_uid}_annotated.png")
+    hm = os.path.join(output_dir, f"{report_uid}_heatmap.png")
+    comp = os.path.join(output_dir, f"{report_uid}_composite.png")
+    pdf = os.path.join(output_dir, f"{report_uid}_report.pdf")
+    txt = os.path.join(output_dir, f"{report_uid}_report.txt")
+    for p in (ann, hm, comp):
+        with open(p, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+    with open(pdf, "wb") as f:
+        f.write(b"%PDF-1.4\n%%EOF")
+    with open(txt, "w", encoding="utf-8") as f:
+        f.write("FINDINGS:\nCARDIOMEGALY\nIMPRESSION:\nTest")
+    return {
+        "text": "FINDINGS:\nCARDIOMEGALY\nIMPRESSION:\nTest",
+        "pdfPath": pdf,
+        "annotatedPath": ann,
+        "heatmapPath": hm,
+        "compositePath": comp,
+        "txtPath": txt,
+        "timestamp": "2026-12-28 12:00:00",
+        "detections": [
+            {
+                "disease": "Cardiomegaly",
+                "confidence": 0.78,
+                "location": "Cardiac silhouette",
+                "modelScores": {"resnet50": 0.80, "densenet121": 0.74},
+                "bboxes": [{"x1": 100, "y1": 120, "x2": 320, "y2": 340, "areaPct": 12.5}],
+                "recommendations": ["Cardiac workup"],
+            }
+        ],
+        "primaryDiagnosis": "Cardiomegaly",
+        "confidenceScore": 0.78,
+        "modelMode": model_mode,
+        "modelLabel": "Mock Ensemble",
+        "device": "MockCPU",
+        "inferenceMs": 123.4,
+        "boxCount": 1,
+        "localizationMethod": "Grad-CAM++",
+    }
+
+
+fake_test_mod.run_model.side_effect = _fake_run_model
+sys.modules["test"] = fake_test_mod
+
+import app as backend  # noqa: E402
+
+backend.UPLOAD_DIR = os.path.join(TMP_DIR, "uploads")
+os.makedirs(backend.UPLOAD_DIR, exist_ok=True)
+
+
+class RespiGuardApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with backend.app.app_context():
+            backend.ensure_schema()
+            if not backend.User.query.filter_by(username="test_doc").first():
+                u = backend.User(
+                    username="test_doc",
+                    password_hash=generate_password_hash("TestPass123!", method="pbkdf2:sha256"),
+                    role="doctor",
+                )
+                backend.db.session.add(u)
+                backend.db.session.commit()
+        cls.client = backend.app.test_client()
+        login_res = cls.client.post(
+            "/api/login", json={"username": "test_doc", "password": "TestPass123!"}
+        )
+        assert login_res.status_code == 200
+        cls.headers = {"Authorization": f"Bearer {login_res.get_json()['token']}"}
+
+    @classmethod
+    def tearDownClass(cls):
+        with backend.app.app_context():
+            backend.db.session.remove()
+            backend.db.engine.dispose()
+        shutil.rmtree(TMP_DIR, ignore_errors=True)
+
+    def test_health_and_auth_guards(self):
+        self.assertEqual(self.client.get("/api/health").status_code, 200)
+        self.assertEqual(self.client.get("/api/history").status_code, 401)
+        self.assertEqual(self.client.get("/api/random-test").status_code, 401)
+        self.assertEqual(self.client.get("/api/profile").status_code, 401)
+        self.assertEqual(self.client.get("/api/analytics").status_code, 401)
+
+    def test_profile_get_and_update(self):
+        res = self.client.get("/api/profile", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        upd = self.client.put(
+            "/api/profile",
+            headers=self.headers,
+            json={"fullname": "Dr. Test Updated", "hospital": "Unit Test Hospital"},
+        )
+        self.assertEqual(upd.status_code, 200)
+        data = upd.get_json()
+        self.assertEqual(data["fullname"], "Dr. Test Updated")
+        self.assertEqual(data["hospital"], "Unit Test Hospital")
+
+    def test_submit_validation(self):
+        bad_id = self.client.post(
+            "/api/submit-scan",
+            headers=self.headers,
+            data={"patientId": "abc", "patientName": "X", "scanFile": (io.BytesIO(b"123"), "a.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(bad_id.status_code, 400)
+
+        bad_ext = self.client.post(
+            "/api/submit-scan",
+            headers=self.headers,
+            data={"patientId": "101", "patientName": "X", "scanFile": (io.BytesIO(b"123"), "a.exe")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(bad_ext.status_code, 400)
+
+    def test_full_scan_lifecycle_and_filters(self):
+        sub = self.client.post(
+            "/api/submit-scan",
+            headers=self.headers,
+            data={
+                "patientId": "7001",
+                "patientName": "Alice Miner",
+                "age": "42",
+                "gender": "Female",
+                "examDate": "2026-12-28",
+                "scanFile": (io.BytesIO(b"\xff\xd8\xff\xe0"), "chest.jpg"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(sub.status_code, 200)
+        scan_id = sub.get_json()["scanId"]
+        self.assertEqual(sub.get_json()["scan"]["gender"], "Female")
+
+        pending = self.client.get("/api/pending-scans", headers=self.headers).get_json()
+        self.assertTrue(any(s["id"] == scan_id for s in pending))
+
+        run = self.client.post(
+            "/run-test",
+            headers=self.headers,
+            json={"scanId": scan_id, "modelMode": "ensemble"},
+        )
+        self.assertEqual(run.status_code, 200)
+        rj = run.get_json()
+        self.assertEqual(rj["primaryDiagnosis"], "Cardiomegaly")
+        self.assertEqual(rj["boxCount"], 1)
+        self.assertTrue(rj["annotatedImage"].startswith("data:image/png;base64,"))
+
+        # Artifacts
+        self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/pdf", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/heatmap", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/bogus", headers=self.headers).status_code, 400)
+
+        # History search & model filter
+        h_match = self.client.get("/api/history?q=cardiomegaly&modelMode=ensemble", headers=self.headers).get_json()
+        self.assertTrue(any(s["id"] == scan_id for s in h_match))
+        h_miss = self.client.get("/api/history?q=cardiomegaly&modelMode=resnet50", headers=self.headers).get_json()
+        self.assertFalse(any(s["id"] == scan_id for s in h_miss))
+
+        # Analytics reflects real scan
+        stats = self.client.get("/api/analytics", headers=self.headers).get_json()["summary"]
+        self.assertGreaterEqual(stats["completedScans"], 1)
+        self.assertEqual(stats["criticalCases"], 1)
+
+        # Feedback persistence
+        fb = self.client.post("/api/feedback", headers=self.headers, json={"rating": 4, "comments": "Looks good"})
+        self.assertEqual(fb.status_code, 201)
+        fbs = self.client.get("/api/feedback", headers=self.headers).get_json()
+        self.assertEqual(len(fbs), 1)
+
+        # Delete cleans DB + artifact
+        dres = self.client.delete(f"/api/scans/{scan_id}", headers=self.headers)
+        self.assertEqual(dres.status_code, 200)
+        self.assertEqual(self.client.get(f"/api/scans/{scan_id}", headers=self.headers).status_code, 404)
+
+    def test_path_traversal_guard(self):
+        self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))
+        self.assertIsNone(backend._resolve_upload_path("C:/Windows/System32/cmd.exe"))
+
+
+if __name__ == "__main__":
+    unittest.main()

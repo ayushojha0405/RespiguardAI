@@ -1,0 +1,215 @@
+import React, { useEffect, useState } from "react";
+import { API_BASE, getAuthHeaders } from "../config";
+import Footer from "./Footer";
+import Sidebar from "./Sidebar";
+import "../styles/MyProfile.css";
+
+const EDIT_FIELDS = [
+  ["fullname", "Full Name"],
+  ["email", "Email"],
+  ["phone", "Phone"],
+  ["qualification", "Qualification"],
+  ["specialization", "Specialization"],
+  ["experience", "Experience"],
+  ["hospital", "Hospital"],
+  ["availability", "Availability"],
+  ["address", "Address"],
+];
+
+const MyProfile = () => {
+  const [profile, setProfile] = useState(null);
+  const [draft, setDraft] = useState({});
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState(null);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/api/profile`, { headers: getAuthHeaders() })
+      .then((res) => {
+        if (!res.ok) throw new Error("Failed to load profile.");
+        return res.json();
+      })
+      .then((data) => {
+        setProfile(data);
+        setDraft(data);
+      })
+      .catch((err) => setStatus({ type: "error", message: err.message }));
+  }, []);
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setStatus(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/profile`, {
+        method: "PUT",
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(draft),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to update profile.");
+      setProfile(data);
+      setDraft(data);
+      setEditing(false);
+      setStatus({ type: "success", message: "Profile updated successfully." });
+    } catch (err) {
+      setStatus({ type: "error", message: err.message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const display = profile || {
+    fullname: `Dr. ${localStorage.getItem("doctorUsername") || "Doctor"}`,
+    qualification: "Loading...",
+    specialization: "",
+    experience: "—",
+    scansHandled: 0,
+    role: "doctor",
+  };
+
+  const initial = (display.fullname || "D").replace(/^Dr\.\s*/i, "").charAt(0).toUpperCase() || "D";
+
+  return (
+    <div className="dashboard-container">
+      <div className="main-section">
+        <Sidebar />
+        <div className="dashboard-content profile-content">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px", borderBottom: "1px solid rgba(16, 92, 112, 0.1)", paddingBottom: "16px" }}>
+            <h1 style={{ margin: 0, borderBottom: "none", paddingBottom: 0 }}>My Profile</h1>
+            <img src="/images/nalco.jpg" alt="NALCO Logo" style={{ height: "40px", objectFit: "contain" }} />
+          </div>
+
+          {status && (
+            <div
+              style={{
+                maxWidth: "800px",
+                margin: "0 auto 16px auto",
+                padding: "10px 14px",
+                borderRadius: "8px",
+                background: status.type === "success" ? "#dcfce7" : "#fee2e2",
+                color: status.type === "success" ? "#166534" : "#991b1b",
+              }}
+            >
+              {status.message}
+            </div>
+          )}
+
+          <div className="profile-id-card">
+            <div className="profile-header-banner"></div>
+            <div className="profile-body">
+              <div className="profile-avatar-wrapper">
+                <div className="profile-avatar">{initial}</div>
+              </div>
+
+              <div className="profile-details">
+                <h2 className="profile-name">{display.fullname}</h2>
+                <p className="profile-title">
+                  {display.qualification} {display.specialization ? `- ${display.specialization}` : ""}
+                </p>
+
+                <div className="profile-stats">
+                  <div className="stat-box">
+                    <h4>Experience</h4>
+                    <p>{display.experience || "N/A"}</p>
+                  </div>
+                  <div className="stat-box">
+                    <h4>Scans Handled</h4>
+                    <p>{display.scansHandled ?? 0}</p>
+                  </div>
+                  <div className="stat-box">
+                    <h4>Role</h4>
+                    <p style={{ textTransform: "capitalize" }}>{display.role || "Doctor"}</p>
+                  </div>
+                </div>
+
+                {editing ? (
+                  <form onSubmit={handleSave}>
+                    <div className="profile-info-grid">
+                      {EDIT_FIELDS.map(([key, label]) => (
+                        <div className="info-item" key={key}>
+                          <label className="info-label" htmlFor={`prof-${key}`}>{label}</label>
+                          <input
+                            id={`prof-${key}`}
+                            type="text"
+                            value={draft[key] || ""}
+                            onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: "6px",
+                              border: "1px solid #cbd5e1",
+                              fontSize: "14px",
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    <div style={{ display: "flex", gap: "10px" }}>
+                      <button type="submit" className="edit-profile-btn" disabled={saving}>
+                        {saving ? "Saving..." : "Save Changes"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraft(profile || {});
+                          setEditing(false);
+                        }}
+                        style={{
+                          padding: "12px 24px",
+                          borderRadius: "8px",
+                          border: "1px solid #cbd5e1",
+                          background: "#ffffff",
+                          cursor: "pointer",
+                          fontWeight: 600,
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="profile-info-grid">
+                      <div className="info-item">
+                        <span className="info-label">Email</span>
+                        <span className="info-value">{display.email || "—"}</span>
+                      </div>
+                      <div className="info-item">
+                        <span className="info-label">Phone</span>
+                        <span className="info-value">{display.phone || "—"}</span>
+                      </div>
+                      <div className="info-item">
+                        <span className="info-label">Hospital</span>
+                        <span className="info-value">{display.hospital || "—"}</span>
+                      </div>
+                      <div className="info-item">
+                        <span className="info-label">Availability</span>
+                        <span className="info-value">{display.availability || "—"}</span>
+                      </div>
+                      <div className="info-item" style={{ gridColumn: "1 / -1" }}>
+                        <span className="info-label">Address</span>
+                        <span className="info-value">{display.address || "—"}</span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="edit-profile-btn"
+                      onClick={() => setEditing(true)}
+                      disabled={!profile}
+                    >
+                      Edit Profile
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <Footer />
+    </div>
+  );
+};
+
+export default MyProfile;

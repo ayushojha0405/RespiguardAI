@@ -1,0 +1,1008 @@
+from datetime import datetime, timedelta
+from functools import wraps
+import base64
+import json
+import os
+import random
+import uuid
+
+from flask import Flask, jsonify, request, send_file
+from flask_cors import CORS
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
+from werkzeug.security import check_password_hash
+from werkzeug.utils import secure_filename
+import jwt
+
+from test import get_model_status, run_model
+
+# --- Paths & App Config ---
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_DIR = os.path.join(BASE_DIR, "temp_images")
+VINDR_TEST_DIR = os.path.join(BASE_DIR, "vindr_images", "images", "test")
+DOCTOR_DATA_PATH = os.path.join(os.path.dirname(BASE_DIR), "src", "DoctorData.json")
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+
+def _load_dotenv_file(path):
+    """Minimal zero-dependency .env loader (does not override existing env vars)."""
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        pass
+
+
+_load_dotenv_file(os.path.join(BASE_DIR, ".env"))
+
+app = Flask(__name__)
+CORS(app)
+app.config["SECRET_KEY"] = os.environ.get(
+    "RESPIGUARD_SECRET_KEY", "dev-respiguard-change-me-in-production"
+)
+app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
+    "DATABASE_URL", "sqlite:///" + os.path.join(BASE_DIR, "respiguard.db")
+)
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
+
+db = SQLAlchemy(app)
+
+
+# --- Database Models ---
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), default="doctor")
+    full_name = db.Column(db.String(120), nullable=True)
+    email = db.Column(db.String(120), nullable=True)
+    phone = db.Column(db.String(40), nullable=True)
+    qualification = db.Column(db.String(120), nullable=True)
+    specialization = db.Column(db.String(120), nullable=True)
+    experience = db.Column(db.String(60), nullable=True)
+    availability = db.Column(db.String(120), nullable=True)
+    hospital = db.Column(db.String(150), nullable=True)
+    address = db.Column(db.String(200), nullable=True)
+    scans = db.relationship("ScanHistory", backref="doctor", lazy=True)
+
+
+class Patient(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    full_name = db.Column(db.String(100), nullable=False)
+    age = db.Column(db.Integer, nullable=True)
+    gender = db.Column(db.String(20), nullable=True)
+    medical_history = db.Column(db.Text, nullable=True)
+    scans = db.relationship("ScanHistory", backref="patient", lazy=True)
+
+
+class ScanHistory(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    patient_id = db.Column(db.Integer, db.ForeignKey("patient.id"), nullable=True)
+    doctor_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    image_path = db.Column(db.String(300), nullable=False)
+    exam_date = db.Column(db.String(20), nullable=True)
+    ai_prediction = db.Column(db.Text, nullable=True)
+    primary_diagnosis = db.Column(db.String(120), nullable=True)
+    confidence_score = db.Column(db.Float, nullable=True)
+    detections_json = db.Column(db.Text, nullable=True)
+    model_mode = db.Column(db.String(50), nullable=True)
+    device_used = db.Column(db.String(80), nullable=True)
+    inference_ms = db.Column(db.Float, nullable=True)
+    report_uid = db.Column(db.String(80), nullable=True)
+    annotated_image_path = db.Column(db.String(300), nullable=True)
+    heatmap_image_path = db.Column(db.String(300), nullable=True)
+    composite_image_path = db.Column(db.String(300), nullable=True)
+    pdf_report_path = db.Column(db.String(300), nullable=True)
+    timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class Feedback(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    doctor_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    rating = db.Column(db.Integer, nullable=False)
+    comments = db.Column(db.Text, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+def ensure_schema():
+    """Create missing tables and add new columns non-destructively to existing SQLite DB."""
+    db.create_all()
+    inspector = inspect(db.engine)
+
+    migrations = {
+        "user": [
+            ("full_name", "VARCHAR(120)"),
+            ("email", "VARCHAR(120)"),
+            ("phone", "VARCHAR(40)"),
+            ("qualification", "VARCHAR(120)"),
+            ("specialization", "VARCHAR(120)"),
+            ("experience", "VARCHAR(60)"),
+            ("availability", "VARCHAR(120)"),
+            ("hospital", "VARCHAR(150)"),
+            ("address", "VARCHAR(200)"),
+        ],
+        "patient": [
+            ("gender", "VARCHAR(20)"),
+        ],
+        "scan_history": [
+            ("exam_date", "VARCHAR(20)"),
+            ("primary_diagnosis", "VARCHAR(120)"),
+            ("detections_json", "TEXT"),
+            ("model_mode", "VARCHAR(50)"),
+            ("device_used", "VARCHAR(80)"),
+            ("inference_ms", "FLOAT"),
+            ("report_uid", "VARCHAR(80)"),
+            ("annotated_image_path", "VARCHAR(300)"),
+            ("heatmap_image_path", "VARCHAR(300)"),
+            ("composite_image_path", "VARCHAR(300)"),
+        ],
+    }
+
+    with db.engine.begin() as conn:
+        for table_name, columns in migrations.items():
+            existing = {col["name"] for col in inspector.get_columns(table_name)}
+            for col_name, col_type in columns:
+                if col_name not in existing:
+                    conn.execute(
+                        text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+                    )
+
+    # Backfill empty doctor profile fields from src/DoctorData.json once
+    seed_map = {}
+    if os.path.isfile(DOCTOR_DATA_PATH):
+        try:
+            with open(DOCTOR_DATA_PATH, "r", encoding="utf-8") as f:
+                seed_map = {d["username"]: d for d in json.load(f) if "username" in d}
+        except (OSError, json.JSONDecodeError):
+            seed_map = {}
+
+    changed = False
+    for user in User.query.all():
+        info = seed_map.get(user.username, {})
+        if not user.full_name:
+            pretty = info.get("fullname") or user.username.replace("_", " ").title()
+            if not pretty.lower().startswith("dr"):
+                pretty = f"Dr. {pretty}"
+            user.full_name = pretty
+            changed = True
+        if not user.email:
+            user.email = info.get("email") or f"{user.username}@nalco.com"
+            changed = True
+        if not user.phone:
+            user.phone = info.get("phone") or "Not set"
+            changed = True
+        if not user.qualification:
+            user.qualification = info.get("qualification") or "MBBS, MD"
+            changed = True
+        if not user.specialization:
+            user.specialization = info.get("specialization") or "Pulmonology / Radiology"
+            changed = True
+        if not user.experience:
+            user.experience = info.get("experience") or "N/A"
+            changed = True
+        if not user.availability:
+            user.availability = info.get("availability") or "Mon-Fri, 9am-5pm"
+            changed = True
+        if not user.hospital:
+            user.hospital = info.get("hospital") or "NALCO Medical Center"
+            changed = True
+        if not user.address:
+            user.address = info.get("address") or "NALCO Township, Damanjodi"
+            changed = True
+    if changed:
+        db.session.commit()
+
+
+with app.app_context():
+    ensure_schema()
+
+
+# --- Helpers ---
+def _resolve_upload_path(stored_path):
+    """Resolve stored relative or absolute paths safely inside UPLOAD_DIR."""
+    if not stored_path:
+        return None
+    normalized = stored_path.replace("\\", "/")
+    candidate = (
+        normalized
+        if os.path.isabs(normalized)
+        else os.path.join(BASE_DIR, normalized)
+    )
+    abs_candidate = os.path.abspath(candidate)
+    abs_upload = os.path.abspath(UPLOAD_DIR)
+    try:
+        if os.path.commonpath([abs_candidate, abs_upload]) == abs_upload:
+            return abs_candidate
+    except ValueError:
+        return None
+    return None
+
+
+def _rel_path(abs_path):
+    if not abs_path:
+        return None
+    return os.path.relpath(abs_path, BASE_DIR).replace("\\", "/")
+
+
+def _encode_image_data_url(path):
+    if not path or not os.path.exists(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    mime = "image/png" if ext == ".png" else "image/jpeg"
+    with open(path, "rb") as f:
+        encoded = base64.b64encode(f.read()).decode("utf-8")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _parse_detections(scan):
+    if not scan.detections_json:
+        return []
+    try:
+        return json.loads(scan.detections_json)
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def _extract_primary_from_text(report_text):
+    """Fallback parser for legacy scan rows created before primary_diagnosis column."""
+    if not report_text:
+        return "Pending", 0.0
+    if "No significant findings detected" in report_text:
+        return "No significant findings", 0.0
+    for line in report_text.splitlines():
+        s = line.strip()
+        if s.endswith(":") and s.isupper() and s not in {
+            "FINDINGS:",
+            "IMPRESSION:",
+            "RECOMMENDATIONS:",
+        }:
+            return s[:-1].title(), 0.0
+    return "Analysis Recorded", 0.0
+
+
+def _serialize_scan(scan, include_full_report=False):
+    patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
+    doctor = db.session.get(User, scan.doctor_id) if scan.doctor_id else None
+    detections = _parse_detections(scan)
+    box_count = sum(len(d.get("bboxes", [])) for d in detections)
+
+    primary_diagnosis = scan.primary_diagnosis
+    confidence_score = scan.confidence_score
+    if scan.ai_prediction and not primary_diagnosis:
+        primary_diagnosis, fallback_conf = _extract_primary_from_text(scan.ai_prediction)
+        if confidence_score is None:
+            confidence_score = fallback_conf
+
+    payload = {
+        "id": scan.id,
+        "patientId": scan.patient_id,
+        "patientName": patient.full_name if patient else "Unknown",
+        "age": patient.age if patient else None,
+        "gender": (patient.gender if patient and patient.gender else "Not recorded"),
+        "examDate": scan.exam_date or (scan.timestamp.strftime("%Y-%m-%d") if scan.timestamp else ""),
+        "doctorName": doctor.username if doctor else "Unknown",
+        "scanFile": os.path.basename(scan.image_path) if scan.image_path else "",
+        "primaryDiagnosis": primary_diagnosis,
+        "confidenceScore": confidence_score,
+        "detectionsCount": len(detections),
+        "boxCount": box_count,
+        "modelMode": scan.model_mode or "legacy",
+        "device": scan.device_used,
+        "inferenceMs": scan.inference_ms,
+        "timestamp": scan.timestamp.strftime("%Y-%m-%d %H:%M:%S") if scan.timestamp else "",
+        "hasPdf": bool(scan.pdf_report_path and os.path.exists(_resolve_upload_path(scan.pdf_report_path) or "")),
+        "hasComposite": bool(
+            scan.composite_image_path
+            and os.path.exists(_resolve_upload_path(scan.composite_image_path) or "")
+        ),
+        "pdfUrl": f"/api/scans/{scan.id}/artifact/pdf" if scan.pdf_report_path else None,
+        "compositeUrl": f"/api/scans/{scan.id}/artifact/composite" if scan.composite_image_path else None,
+        "annotatedUrl": f"/api/scans/{scan.id}/artifact/annotated" if scan.annotated_image_path else None,
+        "heatmapUrl": f"/api/scans/{scan.id}/artifact/heatmap" if scan.heatmap_image_path else None,
+        "originalUrl": f"/api/scans/{scan.id}/artifact/original" if scan.image_path else None,
+    }
+
+    if include_full_report:
+        payload["output"] = scan.ai_prediction or ""
+        payload["detections"] = detections
+
+    return payload
+
+
+def _age_bucket(age):
+    if age is None:
+        return "Unknown"
+    if age <= 18:
+        return "0-18"
+    if age <= 35:
+        return "19-35"
+    if age <= 50:
+        return "36-50"
+    if age <= 65:
+        return "51-65"
+    return "65+"
+
+
+# --- Authentication Decorator ---
+def token_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = None
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+
+        if not token:
+            return jsonify({"error": "Token is missing!"}), 401
+
+        try:
+            data = jwt.decode(token, app.config["SECRET_KEY"], algorithms=["HS256"])
+            current_user = User.query.filter_by(username=data["username"]).first()
+            if not current_user:
+                return jsonify({"error": "User not found!"}), 401
+        except Exception:
+            return jsonify({"error": "Token is invalid or expired!"}), 401
+
+        return f(current_user, *args, **kwargs)
+
+    return decorated
+
+
+# --- API Routes ---
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "modelStatus": get_model_status()}), 200
+
+
+@app.route("/api/login", methods=["POST"])
+def login():
+    try:
+        data = request.get_json(silent=True) or {}
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+
+        user = User.query.filter_by(username=username).first()
+        if user and check_password_hash(user.password_hash, password):
+            token = jwt.encode(
+                {
+                    "username": user.username,
+                    "exp": datetime.utcnow() + timedelta(hours=24),
+                },
+                app.config["SECRET_KEY"],
+                algorithm="HS256",
+            )
+            return (
+                jsonify(
+                    {
+                        "message": "Login successful",
+                        "doctorUsername": user.username,
+                        "role": user.role,
+                        "token": token,
+                    }
+                ),
+                200,
+            )
+        return jsonify({"error": "Invalid credentials"}), 401
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/submit-scan", methods=["POST"])
+@token_required
+def submit_scan(current_user):
+    try:
+        raw_patient_id = (request.form.get("patientId") or "").strip()
+        patient_name = (request.form.get("patientName") or "").strip()
+        raw_age = (request.form.get("age") or "").strip()
+        gender = (request.form.get("gender") or "").strip()
+        exam_date = (request.form.get("examDate") or "").strip() or datetime.utcnow().strftime("%Y-%m-%d")
+
+        if not raw_patient_id or not patient_name:
+            return jsonify({"error": "Patient ID and Name are required."}), 400
+
+        try:
+            patient_id_val = int(raw_patient_id)
+        except ValueError:
+            return jsonify({"error": "Patient ID must be a valid number."}), 400
+
+        age_val = None
+        if raw_age:
+            try:
+                age_val = int(raw_age)
+                if age_val < 0 or age_val > 130:
+                    return jsonify({"error": "Age must be between 0 and 130."}), 400
+            except ValueError:
+                return jsonify({"error": "Age must be a valid number."}), 400
+
+        if "scanFile" not in request.files:
+            return jsonify({"error": "No file uploaded."}), 400
+
+        file = request.files["scanFile"]
+        if not file.filename:
+            return jsonify({"error": "No file selected."}), 400
+
+        ext = os.path.splitext(file.filename)[1].lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            return (
+                jsonify({"error": "Unsupported file type. Upload .jpg, .jpeg, or .png."}),
+                400,
+            )
+
+        safe_name = secure_filename(file.filename)
+        unique_name = f"upload_{uuid.uuid4().hex[:12]}_{safe_name}"
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        abs_image_path = os.path.join(UPLOAD_DIR, unique_name)
+        file.save(abs_image_path)
+
+        patient = db.session.get(Patient, patient_id_val)
+        if not patient:
+            patient = Patient(
+                id=patient_id_val,
+                full_name=patient_name,
+                age=age_val,
+                gender=gender or None,
+            )
+            db.session.add(patient)
+        else:
+            patient.full_name = patient_name
+            if age_val is not None:
+                patient.age = age_val
+            if gender:
+                patient.gender = gender
+        db.session.commit()
+
+        new_scan = ScanHistory(
+            patient_id=patient.id,
+            doctor_id=current_user.id,
+            image_path=_rel_path(abs_image_path),
+            exam_date=exam_date,
+            ai_prediction=None,
+            pdf_report_path=None,
+        )
+        db.session.add(new_scan)
+        db.session.commit()
+
+        return (
+            jsonify(
+                {
+                    "message": "Scan submitted successfully",
+                    "scanId": new_scan.id,
+                    "scan": _serialize_scan(new_scan),
+                }
+            ),
+            200,
+        )
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/run-test", methods=["POST"])
+@token_required
+def run_test(current_user):
+    try:
+        data = request.get_json(silent=True) or {}
+        scan_id = data.get("scanId")
+        model_mode = (data.get("modelMode") or "ensemble").strip().lower()
+
+        if not scan_id:
+            return jsonify({"error": "Missing scanId"}), 400
+
+        scan = db.session.get(ScanHistory, int(scan_id))
+        if not scan:
+            return jsonify({"error": "Scan not found"}), 404
+
+        abs_image_path = _resolve_upload_path(scan.image_path)
+        if not abs_image_path or not os.path.exists(abs_image_path):
+            return jsonify({"error": "Source scan image not found on server."}), 404
+
+        patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
+        patient_meta = {
+            "patientId": str(scan.patient_id or "Unknown"),
+            "patientName": patient.full_name if patient else "Unknown",
+            "age": str(patient.age) if patient and patient.age is not None else "N/A",
+            "gender": patient.gender if patient and patient.gender else "Not recorded",
+            "examDate": scan.exam_date or datetime.utcnow().strftime("%Y-%m-%d"),
+            "doctorName": current_user.username,
+        }
+
+        report_uid = f"scan_{scan.id}_{uuid.uuid4().hex[:8]}"
+        result = run_model(
+            abs_image_path,
+            patient_id=str(scan.patient_id or "Unknown"),
+            report_uid=report_uid,
+            model_mode=model_mode,
+            patient_meta=patient_meta,
+            output_dir=UPLOAD_DIR,
+        )
+
+        # Clean up previous report artifacts for this scan if re-run
+        for old_path in [
+            scan.annotated_image_path,
+            scan.heatmap_image_path,
+            scan.composite_image_path,
+            scan.pdf_report_path,
+        ]:
+            old_abs = _resolve_upload_path(old_path)
+            if old_abs and os.path.exists(old_abs):
+                try:
+                    os.remove(old_abs)
+                except OSError:
+                    pass
+
+        scan.ai_prediction = result["text"]
+        scan.primary_diagnosis = result["primaryDiagnosis"]
+        scan.confidence_score = result["confidenceScore"]
+        scan.detections_json = json.dumps(result["detections"])
+        scan.model_mode = result["modelMode"]
+        scan.device_used = result["device"]
+        scan.inference_ms = result["inferenceMs"]
+        scan.report_uid = report_uid
+        scan.annotated_image_path = _rel_path(result["annotatedPath"])
+        scan.heatmap_image_path = _rel_path(result["heatmapPath"])
+        scan.composite_image_path = _rel_path(result["compositePath"])
+        scan.pdf_report_path = _rel_path(result["pdfPath"])
+        scan.timestamp = datetime.utcnow()
+        db.session.commit()
+
+        return (
+            jsonify(
+                {
+                    "scanId": scan.id,
+                    "output": result["text"],
+                    "detections": result["detections"],
+                    "primaryDiagnosis": result["primaryDiagnosis"],
+                    "confidenceScore": result["confidenceScore"],
+                    "modelMode": result["modelMode"],
+                    "modelLabel": result["modelLabel"],
+                    "device": result["device"],
+                    "inferenceMs": result["inferenceMs"],
+                    "boxCount": result["boxCount"],
+                    "localizationMethod": result["localizationMethod"],
+                    "pdfUrl": f"/api/scans/{scan.id}/artifact/pdf",
+                    "annotatedImage": _encode_image_data_url(result["annotatedPath"]),
+                    "heatmapImage": _encode_image_data_url(result["heatmapPath"]),
+                    "compositeImage": _encode_image_data_url(result["compositePath"]),
+                    "timestamp": result["timestamp"],
+                }
+            ),
+            200,
+        )
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/scans/<int:scan_id>", methods=["GET"])
+@token_required
+def get_scan(current_user, scan_id):
+    scan = db.session.get(ScanHistory, scan_id)
+    if not scan:
+        return jsonify({"error": "Scan not found"}), 404
+    return jsonify(_serialize_scan(scan, include_full_report=True)), 200
+
+
+@app.route("/api/scans/<int:scan_id>/artifact/<artifact_type>", methods=["GET"])
+@token_required
+def get_scan_artifact(current_user, scan_id, artifact_type):
+    scan = db.session.get(ScanHistory, scan_id)
+    if not scan:
+        return jsonify({"error": "Scan not found"}), 404
+
+    path_map = {
+        "pdf": (scan.pdf_report_path, "application/pdf"),
+        "annotated": (scan.annotated_image_path, "image/png"),
+        "heatmap": (scan.heatmap_image_path, "image/png"),
+        "composite": (scan.composite_image_path, "image/png"),
+        "original": (scan.image_path, None),
+    }
+    if artifact_type not in path_map:
+        return jsonify({"error": "Invalid artifact type"}), 400
+
+    stored_path, mimetype = path_map[artifact_type]
+    abs_path = _resolve_upload_path(stored_path)
+    if not abs_path or not os.path.exists(abs_path):
+        return jsonify({"error": f"{artifact_type} artifact not found"}), 404
+
+    if mimetype is None:
+        ext = os.path.splitext(abs_path)[1].lower()
+        mimetype = "image/png" if ext == ".png" else "image/jpeg"
+
+    return send_file(abs_path, mimetype=mimetype)
+
+
+@app.route("/api/scans/<int:scan_id>", methods=["DELETE"])
+@token_required
+def delete_scan(current_user, scan_id):
+    try:
+        scan = db.session.get(ScanHistory, scan_id)
+        if not scan:
+            return jsonify({"error": "Scan not found"}), 404
+
+        paths_to_check = [
+            scan.annotated_image_path,
+            scan.heatmap_image_path,
+            scan.composite_image_path,
+            scan.pdf_report_path,
+        ]
+        # Delete the txt sidecar if report_uid exists
+        if scan.report_uid:
+            paths_to_check.append(f"temp_images/{scan.report_uid}_report.txt")
+
+        # Only delete the source image if no other ScanHistory row references it
+        other_refs = ScanHistory.query.filter(
+            ScanHistory.image_path == scan.image_path, ScanHistory.id != scan.id
+        ).count()
+        if other_refs == 0:
+            paths_to_check.append(scan.image_path)
+
+        db.session.delete(scan)
+        db.session.commit()
+
+        for rel in paths_to_check:
+            abs_p = _resolve_upload_path(rel)
+            if abs_p and os.path.exists(abs_p):
+                try:
+                    os.remove(abs_p)
+                except OSError:
+                    pass
+
+        return jsonify({"message": "Scan deleted successfully", "scanId": scan_id}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/get-pdf/<report_id>", methods=["GET"])
+@token_required
+def get_pdf(current_user, report_id):
+    safe_id = secure_filename(report_id)
+    pdf_path = _resolve_upload_path(f"temp_images/{safe_id}_report.pdf")
+    if pdf_path and os.path.exists(pdf_path):
+        return send_file(pdf_path, mimetype="application/pdf")
+    return jsonify({"error": "PDF not found"}), 404
+
+
+@app.route("/api/random-test", methods=["GET"])
+@token_required
+def run_random_test(current_user):
+    try:
+        model_mode = (request.args.get("modelMode") or "ensemble").strip().lower()
+        if not os.path.isdir(VINDR_TEST_DIR):
+            return jsonify({"error": "VinDr-CXR test directory not found."}), 404
+
+        images = [
+            f
+            for f in os.listdir(VINDR_TEST_DIR)
+            if f.lower().endswith((".png", ".jpg", ".jpeg"))
+        ]
+        if not images:
+            return jsonify({"error": "No test images found"}), 404
+
+        selected_image = random.choice(images)
+        image_path = os.path.join(VINDR_TEST_DIR, selected_image)
+        report_uid = f"TEST_{uuid.uuid4().hex[:8]}"
+
+        result = run_model(
+            image_path,
+            patient_id=report_uid,
+            report_uid=report_uid,
+            model_mode=model_mode,
+            patient_meta={
+                "patientId": report_uid,
+                "patientName": "VinDr-CXR Benchmark Sample",
+                "age": "N/A",
+                "gender": "N/A",
+                "examDate": datetime.utcnow().strftime("%Y-%m-%d"),
+                "doctorName": current_user.username,
+            },
+            output_dir=UPLOAD_DIR,
+        )
+
+        return (
+            jsonify(
+                {
+                    "imageName": selected_image,
+                    "reportUid": report_uid,
+                    "imageData": _encode_image_data_url(result["compositePath"]),
+                    "annotatedImage": _encode_image_data_url(result["annotatedPath"]),
+                    "heatmapImage": _encode_image_data_url(result["heatmapPath"]),
+                    "compositeImage": _encode_image_data_url(result["compositePath"]),
+                    "detections": result["detections"],
+                    "primaryDiagnosis": result["primaryDiagnosis"],
+                    "confidenceScore": result["confidenceScore"],
+                    "modelMode": result["modelMode"],
+                    "modelLabel": result["modelLabel"],
+                    "device": result["device"],
+                    "inferenceMs": result["inferenceMs"],
+                    "boxCount": result["boxCount"],
+                    "localizationMethod": result["localizationMethod"],
+                    "pdfUrl": f"/get-pdf/{report_uid}",
+                    "output": result["text"],
+                }
+            ),
+            200,
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/history", methods=["GET"])
+@token_required
+def get_history(current_user):
+    try:
+        q = (request.args.get("q") or "").strip().lower()
+        model_filter = (request.args.get("modelMode") or "").strip().lower()
+
+        scans = (
+            ScanHistory.query.filter(ScanHistory.ai_prediction.isnot(None))
+            .order_by(ScanHistory.timestamp.desc())
+            .all()
+        )
+        items = [_serialize_scan(s) for s in scans]
+        if model_filter and model_filter != "all":
+            items = [it for it in items if (it.get("modelMode") or "").lower() == model_filter]
+        if q:
+            items = [
+                it
+                for it in items
+                if q in str(it.get("patientId", "")).lower()
+                or q in (it.get("patientName") or "").lower()
+                or q in (it.get("primaryDiagnosis") or "").lower()
+                or q in (it.get("doctorName") or "").lower()
+            ]
+        return jsonify(items), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/profile", methods=["GET"])
+@token_required
+def get_profile(current_user):
+    scans_handled = ScanHistory.query.filter_by(doctor_id=current_user.id).count()
+    return (
+        jsonify(
+            {
+                "username": current_user.username,
+                "role": current_user.role,
+                "fullname": current_user.full_name or f"Dr. {current_user.username}",
+                "email": current_user.email or "",
+                "phone": current_user.phone or "",
+                "qualification": current_user.qualification or "",
+                "specialization": current_user.specialization or "",
+                "experience": current_user.experience or "",
+                "availability": current_user.availability or "",
+                "hospital": current_user.hospital or "",
+                "address": current_user.address or "",
+                "scansHandled": scans_handled,
+            }
+        ),
+        200,
+    )
+
+
+@app.route("/api/profile", methods=["PUT"])
+@token_required
+def update_profile(current_user):
+    try:
+        data = request.get_json(silent=True) or {}
+        field_map = {
+            "fullname": "full_name",
+            "email": "email",
+            "phone": "phone",
+            "qualification": "qualification",
+            "specialization": "specialization",
+            "experience": "experience",
+            "availability": "availability",
+            "hospital": "hospital",
+            "address": "address",
+        }
+        for json_key, col_name in field_map.items():
+            if json_key in data:
+                val = str(data[json_key] or "").strip()
+                setattr(current_user, col_name, val[:200] if val else None)
+        db.session.commit()
+        return get_profile.__wrapped__(current_user)
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.errorhandler(413)
+def file_too_large(_err):
+    return jsonify({"error": "File too large. Maximum upload size is 20 MB."}), 413
+
+
+@app.errorhandler(404)
+def not_found(_err):
+    return jsonify({"error": "Endpoint or resource not found."}), 404
+
+
+@app.errorhandler(500)
+def server_error(_err):
+    return jsonify({"error": "Internal server error."}), 500
+
+
+@app.route("/api/pending-scans", methods=["GET"])
+@token_required
+def pending_scans(current_user):
+    try:
+        scans = (
+            ScanHistory.query.filter(ScanHistory.ai_prediction.is_(None))
+            .order_by(ScanHistory.timestamp.desc())
+            .all()
+        )
+        return jsonify([_serialize_scan(s) for s in scans]), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/analytics", methods=["GET"])
+@token_required
+def get_analytics(current_user):
+    try:
+        patients = Patient.query.all()
+        scans = ScanHistory.query.order_by(ScanHistory.timestamp.asc()).all()
+
+        completed = [s for s in scans if s.ai_prediction is not None]
+        pending = [s for s in scans if s.ai_prediction is None]
+
+        critical_cases = 0
+        clear_scans = 0
+        disease_counts = {}
+        monthly_counts = {}
+        model_usage = {}
+        latencies = []
+
+        for scan in completed:
+            if scan.inference_ms is not None:
+                latencies.append(scan.inference_ms)
+            mode = scan.model_mode or "legacy"
+            model_usage[mode] = model_usage.get(mode, 0) + 1
+
+            month_key = scan.timestamp.strftime("%b %Y") if scan.timestamp else "Unknown"
+            monthly_counts[month_key] = monthly_counts.get(month_key, 0) + 1
+
+            detections = _parse_detections(scan)
+            if detections:
+                top_conf = max(d.get("confidence", 0.0) for d in detections)
+                if top_conf >= 0.7:
+                    critical_cases += 1
+                for d in detections:
+                    name = d.get("disease", "Unknown")
+                    disease_counts[name] = disease_counts.get(name, 0) + 1
+            else:
+                primary = scan.primary_diagnosis
+                if not primary:
+                    primary, _ = _extract_primary_from_text(scan.ai_prediction)
+                if primary and "no significant" in primary.lower():
+                    clear_scans += 1
+                elif primary:
+                    disease_counts[primary] = disease_counts.get(primary, 0) + 1
+
+        at_risk = max(0, len(completed) - clear_scans - critical_cases)
+
+        demo_buckets = {b: {"ageGroup": b, "male": 0, "female": 0, "other": 0} for b in ["0-18", "19-35", "36-50", "51-65", "65+", "Unknown"]}
+        for p in patients:
+            b = _age_bucket(p.age)
+            g = (p.gender or "").lower()
+            if g == "male":
+                demo_buckets[b]["male"] += 1
+            elif g == "female":
+                demo_buckets[b]["female"] += 1
+            else:
+                demo_buckets[b]["other"] += 1
+        demographics = [v for v in demo_buckets.values() if v["male"] + v["female"] + v["other"] > 0]
+
+        disease_distribution = [
+            {"name": name, "value": count}
+            for name, count in sorted(disease_counts.items(), key=lambda x: -x[1])[:8]
+        ]
+        monthly_volume = [
+            {"month": month, "scans": count}
+            for month, count in monthly_counts.items()
+        ]
+
+        return (
+            jsonify(
+                {
+                    "summary": {
+                        "totalPatients": len(patients),
+                        "totalScans": len(scans),
+                        "completedScans": len(completed),
+                        "pendingScans": len(pending),
+                        "criticalCases": critical_cases,
+                        "clearScans": clear_scans,
+                        "avgInferenceMs": round(sum(latencies) / len(latencies), 1)
+                        if latencies
+                        else None,
+                    },
+                    "monthlyVolume": monthly_volume,
+                    "statusDistribution": [
+                        {"name": "Clear", "value": clear_scans},
+                        {"name": "Needs Review", "value": at_risk},
+                        {"name": "High Confidence Finding", "value": critical_cases},
+                    ],
+                    "demographics": demographics,
+                    "diseaseDistribution": disease_distribution,
+                    "modelUsage": [
+                        {"model": k, "count": v} for k, v in model_usage.items()
+                    ],
+                    "modelInfo": get_model_status(),
+                }
+            ),
+            200,
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/feedback", methods=["POST"])
+@token_required
+def submit_feedback(current_user):
+    try:
+        data = request.get_json(silent=True) or {}
+        rating = int(data.get("rating", 5))
+        comments = (data.get("comments") or "").strip()
+
+        if rating < 1 or rating > 5:
+            return jsonify({"error": "Rating must be between 1 and 5."}), 400
+        if not comments:
+            return jsonify({"error": "Please provide feedback comments."}), 400
+
+        fb = Feedback(doctor_id=current_user.id, rating=rating, comments=comments)
+        db.session.add(fb)
+        db.session.commit()
+
+        return (
+            jsonify(
+                {
+                    "message": "Feedback saved successfully.",
+                    "id": fb.id,
+                    "rating": fb.rating,
+                    "createdAt": fb.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            ),
+            201,
+        )
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/feedback", methods=["GET"])
+@token_required
+def list_feedback(current_user):
+    entries = Feedback.query.order_by(Feedback.created_at.desc()).limit(50).all()
+    result = []
+    for fb in entries:
+        doc = db.session.get(User, fb.doctor_id) if fb.doctor_id else None
+        result.append(
+            {
+                "id": fb.id,
+                "doctorName": doc.username if doc else "Unknown",
+                "rating": fb.rating,
+                "comments": fb.comments,
+                "createdAt": fb.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+    return jsonify(result), 200
+
+
+if __name__ == "__main__":
+    app.run(
+        debug=os.environ.get("FLASK_DEBUG", "false").lower() == "true",
+        port=5000,
+    )

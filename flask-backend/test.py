@@ -1,0 +1,1197 @@
+import datetime
+import os
+import threading
+import time
+import warnings
+
+import cv2
+import numpy as np
+import skimage.io
+import torch
+import torch.nn.functional as F
+import torchvision
+import torchxrayvision as xrv
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.platypus import (
+    Image as RLImage,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# --- Device Selection (safe CUDA probe for RTX 50-series / sm_120) ---
+def _select_device():
+    if torch.cuda.is_available():
+        try:
+            probe = torch.zeros(1, device="cuda")
+            _ = (probe + 1).item()
+            name = torch.cuda.get_device_name(0)
+            print(f"[RespiGuard] Using GPU acceleration: {name}")
+            return torch.device("cuda"), name
+        except Exception as exc:
+            print(f"[RespiGuard] CUDA detected but unusable ({exc}); falling back to CPU.")
+    print("[RespiGuard] Using CPU inference.")
+    return torch.device("cpu"), "CPU"
+
+
+DEVICE, DEVICE_NAME = _select_device()
+_MODEL_LOCK = threading.Lock()
+
+CLASS_MAPPING = {
+    "Atelectasis": "Atelectasis",
+    "Cardiomegaly": "Cardiomegaly",
+    "Consolidation": "Consolidation",
+    "Infiltration": "Infiltration",
+    "Pneumothorax": "Pneumothorax",
+    "Fibrosis": "Pulmonary fibrosis",
+    "Effusion": "Pleural effusion",
+    "Pleural_Thickening": "Pleural thickening",
+    "Nodule": "Nodule-Mass",
+    "Mass": "Nodule-Mass",
+    "Edema": "Pulmonary Edema",
+    "Emphysema": "Emphysema",
+    "Pneumonia": "Pneumonia",
+    "Hernia": "Hernia",
+    "Lung Lesion": "Lung Lesion",
+    "Fracture": "Fracture",
+    "Lung Opacity": "Lung Opacity",
+    "Enlarged Cardiomediastinum": "Enlarged Cardiomediastinum",
+}
+
+BOX_PALETTE_BGR = [
+    (68, 68, 239),    # red
+    (22, 115, 249),   # orange
+    (8, 179, 234),    # amber
+    (129, 185, 16),   # emerald
+    (201, 166, 28),   # teal
+    (246, 92, 139),   # violet
+]
+
+MODEL_SPECS = {
+    "resnet50": {
+        "label": "ResNet-50 (512x512, VinDr-CXR cohort)",
+        "resolution": 512,
+        "weight": 0.65,
+    },
+    "densenet121": {
+        "label": "DenseNet-121 (224x224, multi-cohort)",
+        "resolution": 224,
+        "weight": 0.35,
+    },
+}
+
+MODELS = {}
+MODEL_ERRORS = {}
+
+
+def _load_models():
+    """Load ResNet-50 (512px) and DenseNet-121 (224px) with graceful fallback."""
+    global MODELS, MODEL_ERRORS
+    try:
+        print("[RespiGuard] Loading torchxrayvision resnet50-res512-all...")
+        rn = xrv.models.ResNet(weights="resnet50-res512-all").to(DEVICE)
+        rn.eval()
+        MODELS["resnet50"] = rn
+        print("[RespiGuard] resnet50-res512-all ready.")
+    except Exception as exc:
+        MODEL_ERRORS["resnet50"] = str(exc)
+        print(f"[RespiGuard] Failed to load resnet50-res512-all: {exc}")
+
+    try:
+        print("[RespiGuard] Loading torchxrayvision densenet121-res224-all...")
+        dn = xrv.models.DenseNet(weights="densenet121-res224-all").to(DEVICE)
+        dn.eval()
+        MODELS["densenet121"] = dn
+        print("[RespiGuard] densenet121-res224-all ready.")
+    except Exception as exc:
+        MODEL_ERRORS["densenet121"] = str(exc)
+        print(f"[RespiGuard] Failed to load densenet121-res224-all: {exc}")
+
+
+_load_models()
+
+
+def _warmup_models():
+    """Run one tiny dummy forward pass on CUDA so cuDNN autotuning finishes at startup."""
+    if DEVICE.type != "cuda" or not MODELS:
+        return
+    with _MODEL_LOCK:
+        for key in MODELS:
+            res = MODEL_SPECS[key]["resolution"]
+            try:
+                dummy = torch.zeros((1, 1, res, res), dtype=torch.float32, device=DEVICE)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+                    _forward_logits_and_target(key, dummy)
+                torch.cuda.synchronize()
+                print(f"[RespiGuard] CUDA warmup complete for {key} ({res}x{res}).")
+            except Exception as exc:
+                print(f"[RespiGuard] Warmup skipped for {key}: {exc}")
+
+
+def get_model_status():
+    loaded = list(MODELS.keys())
+    return {
+        "device": DEVICE.type,
+        "deviceName": DEVICE_NAME,
+        "cudaAvailable": torch.cuda.is_available(),
+        "loadedModels": loaded,
+        "errors": MODEL_ERRORS,
+        "defaultMode": "ensemble" if len(loaded) == 2 else (loaded[0] if loaded else "unavailable"),
+        "availableModes": [
+            {"id": "ensemble", "label": "Dual-Model Ensemble (ResNet-50 512px + DenseNet-121 224px)", "available": len(loaded) == 2},
+            {"id": "resnet50", "label": "ResNet-50 (512x512, high-res)", "available": "resnet50" in MODELS},
+            {"id": "densenet121", "label": "DenseNet-121 (224x224, baseline)", "available": "densenet121" in MODELS},
+        ],
+        "localizationMethod": "Grad-CAM++ weakly-supervised heatmaps & contour bounding boxes",
+        "pathologiesCount": 18,
+    }
+
+
+def _resolve_active_models(model_mode):
+    mode = (model_mode or "ensemble").lower()
+    if mode == "resnet50" and "resnet50" in MODELS:
+        return "resnet50", ["resnet50"], MODEL_SPECS["resnet50"]["label"]
+    if mode == "densenet121" and "densenet121" in MODELS:
+        return "densenet121", ["densenet121"], MODEL_SPECS["densenet121"]["label"]
+    if "resnet50" in MODELS and "densenet121" in MODELS:
+        return "ensemble", ["resnet50", "densenet121"], "Ensemble: ResNet-50 (512px) + DenseNet-121 (224px)"
+    if "resnet50" in MODELS:
+        return "resnet50", ["resnet50"], MODEL_SPECS["resnet50"]["label"]
+    if "densenet121" in MODELS:
+        return "densenet121", ["densenet121"], MODEL_SPECS["densenet121"]["label"]
+    raise RuntimeError("No chest X-ray models are loaded.")
+
+
+def _preprocess_image(image_path, resolution):
+    """Load, normalize to [-1024, 1024], center-crop square, and resize cleanly."""
+    raw = skimage.io.imread(image_path)
+    if raw is None:
+        raise ValueError(f"Could not read image: {image_path}")
+
+    # Handle RGBA / RGB / grayscale consistently
+    if raw.ndim == 3:
+        if raw.shape[2] == 4:
+            raw = raw[:, :, :3]
+        raw_gray = raw.mean(axis=2)
+    else:
+        raw_gray = raw.astype(np.float32)
+
+    orig_h, orig_w = raw_gray.shape[:2]
+    max_val = 65535.0 if raw.dtype == np.uint16 else 255.0
+    norm = xrv.datasets.normalize(raw_gray.astype(np.float32), max_val)
+
+    # Track exact square center-crop box so heatmaps & boxes map accurately back to (orig_w, orig_h)
+    side = min(orig_h, orig_w)
+    y0 = (orig_h - side) // 2
+    x0 = (orig_w - side) // 2
+    crop = norm[y0 : y0 + side, x0 : x0 + side]
+    crop_resized = cv2.resize(crop, (resolution, resolution), interpolation=cv2.INTER_AREA)
+
+    tensor = torch.from_numpy(crop_resized.astype(np.float32)).unsqueeze(0).unsqueeze(0).to(DEVICE)
+    return tensor, (orig_h, orig_w), (x0, y0, side)
+
+
+def _forward_logits_and_target(model_key, x):
+    """Return raw pre-sigmoid logits and the target spatial conv module for Grad-CAM++."""
+    model = MODELS[model_key]
+    if model_key == "resnet50":
+        target_layer = model.model.layer4
+        logits = model.model(x)
+    else:
+        target_layer = model.features.denseblock4
+        feats = model.features2(x)
+        logits = model.classifier(feats)
+    return logits, target_layer
+
+
+def _compute_gradcam_pp(model_key, tensor, class_idx):
+    """Compute Grad-CAM++ map on raw pre-sigmoid logits (avoids op_norm saturation)."""
+    model = MODELS[model_key]
+    target_layer = model.model.layer4 if model_key == "resnet50" else model.features.denseblock4
+
+    activations = {}
+    gradients = {}
+
+    def fwd_hook(_module, _inp, out):
+        activations["val"] = out
+
+    def bwd_hook(_module, _grad_in, grad_out):
+        gradients["val"] = grad_out[0]
+
+    h_fwd = target_layer.register_forward_hook(fwd_hook)
+    h_bwd = target_layer.register_full_backward_hook(bwd_hook)
+
+    try:
+        model.zero_grad(set_to_none=True)
+        x = tensor.detach().clone().requires_grad_(True)
+        # Forward in FP16 autocast on CUDA for speed; keep Grad-CAM++ backward math in FP32
+        if DEVICE.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                logits, _ = _forward_logits_and_target(model_key, x)
+            logits = logits.float()
+        else:
+            logits, _ = _forward_logits_and_target(model_key, x)
+        score = logits[0, class_idx]
+        score.backward()
+
+        acts = activations["val"].detach().float()
+        grads = gradients["val"].detach().float()
+
+        grads_2 = grads.pow(2)
+        grads_3 = grads.pow(3)
+        sum_acts = (acts * grads_3).sum(dim=(2, 3), keepdim=True)
+        denom = 2.0 * grads_2 + sum_acts
+        alpha = torch.where(
+            denom.abs() > 1e-8,
+            grads_2 / (denom + 1e-8),
+            torch.zeros_like(grads_2),
+        )
+        weights = (alpha * F.relu(grads)).sum(dim=(2, 3), keepdim=True)
+        cam = F.relu((weights * acts).sum(dim=1)).squeeze(0)
+        cam_np = cam.cpu().numpy().astype(np.float32)
+
+        cam_min, cam_max = float(cam_np.min()), float(cam_np.max())
+        if cam_max - cam_min > 1e-8:
+            cam_np = (cam_np - cam_min) / (cam_max - cam_min)
+        else:
+            cam_np = np.zeros_like(cam_np)
+        return cam_np
+    finally:
+        h_fwd.remove()
+        h_bwd.remove()
+        model.zero_grad(set_to_none=True)
+
+
+def _predict_single_model(model_key, tensor):
+    """Run forward pass and return calibrated probabilities + valid mask (ignoring NaN op_threshs)."""
+    model = MODELS[model_key]
+    with torch.no_grad():
+        if DEVICE.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                logits, _ = _forward_logits_and_target(model_key, tensor)
+            logits = logits.float()
+        else:
+            logits, _ = _forward_logits_and_target(model_key, tensor)
+        probs = torch.sigmoid(logits)
+        if hasattr(model, "op_threshs") and model.op_threshs is not None:
+            valid_mask = ~torch.isnan(model.op_threshs)
+            probs = xrv.models.op_norm(probs, model.op_threshs)
+        else:
+            valid_mask = torch.ones(probs.shape[1], dtype=torch.bool, device=probs.device)
+
+    probs_np = probs[0].cpu().numpy()
+    valid_np = valid_mask.cpu().numpy()
+    out = {}
+    for idx, pathology in enumerate(model.pathologies):
+        if bool(valid_np[idx]):
+            out[pathology] = (float(np.clip(probs_np[idx], 0.0, 1.0)), idx)
+    return out
+
+
+def _compute_work_hw(orig_hw, max_side=768):
+    orig_h, orig_w = orig_hw
+    longest = max(orig_h, orig_w)
+    if longest <= max_side:
+        return (orig_h, orig_w), 1.0
+    scale = max_side / float(longest)
+    return (max(1, int(round(orig_h * scale))), max(1, int(round(orig_w * scale)))), scale
+
+
+def _map_cam_to_work_image(cam_small, work_hw, crop_box_orig, work_scale):
+    """Project square crop CAM into capped working resolution (fast blur/contours, exact crop mapping)."""
+    work_h, work_w = work_hw
+    x0, y0, side = crop_box_orig
+    wx0 = int(round(x0 * work_scale))
+    wy0 = int(round(y0 * work_scale))
+    wside = max(8, int(round(side * work_scale)))
+    # Clamp strictly inside working bounds
+    wx2 = min(work_w, wx0 + wside)
+    wy2 = min(work_h, wy0 + wside)
+    cw = max(1, wx2 - wx0)
+    ch = max(1, wy2 - wy0)
+
+    cam_crop = cv2.resize(cam_small, (cw, ch), interpolation=cv2.INTER_CUBIC)
+    cam_crop = np.clip(cam_crop, 0.0, 1.0)
+    ksize = max(11, int(min(cw, ch) * 0.04) | 1)
+    cam_crop = cv2.GaussianBlur(cam_crop, (ksize, ksize), 0)
+
+    # Suppress narrow edge border (2.5%) to reduce L/R film-marker artifacts
+    margin = max(2, int(min(cw, ch) * 0.025))
+    cam_crop[:margin, :] *= 0.25
+    cam_crop[-margin:, :] *= 0.25
+    cam_crop[:, :margin] *= 0.25
+    cam_crop[:, -margin:] *= 0.25
+
+    work_cam = np.zeros((work_h, work_w), dtype=np.float32)
+    work_cam[wy0:wy2, wx0:wx2] = cam_crop
+    cmax = float(work_cam.max())
+    if cmax > 1e-6:
+        work_cam /= cmax
+    return work_cam
+
+
+def _extract_bounding_boxes(work_cam, orig_hw=None, max_boxes=2, min_area_ratio=0.008):
+    """Threshold normalized Grad-CAM++ heatmap into clean boxes scaled to original image coords."""
+    h, w = work_cam.shape[:2]
+    orig_h, orig_w = orig_hw or (h, w)
+    sx = orig_w / float(w)
+    sy = orig_h / float(h)
+
+    max_val = float(work_cam.max())
+    if max_val < 0.25:
+        return []
+
+    thresh = max(0.50, 0.68 * max_val)
+    binary = (work_cam >= thresh).astype(np.uint8) * 255
+    k = max(5, (min(h, w) // 80) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    min_area = h * w * min_area_ratio
+
+    def _to_box(x, y, bw, bh, rank=1.0):
+        roi = work_cam[y : y + bh, x : x + bw]
+        return {
+            "x1": int(max(0, round(x * sx))),
+            "y1": int(max(0, round(y * sy))),
+            "x2": int(min(orig_w - 1, round((x + bw) * sx))),
+            "y2": int(min(orig_h - 1, round((y + bh) * sy))),
+            "areaPct": round((bw * bh) / float(h * w) * 100.0, 2),
+            "peakScore": round(float(roi.max()) if roi.size else 0.0, 3),
+            "_rank": rank,
+        }
+
+    candidates = []
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area:
+            continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        roi = work_cam[y : y + bh, x : x + bw]
+        peak = float(roi.max()) if roi.size else 0.0
+        mean_act = float(roi.mean()) if roi.size else 0.0
+        candidates.append(_to_box(x, y, bw, bh, rank=peak * (mean_act + 0.1)))
+
+    candidates.sort(key=lambda b: b["_rank"], reverse=True)
+    # Fallback: if all contours were filtered as slightly small, box the peak region
+    if not candidates:
+        contours_any = sorted(contours, key=cv2.contourArea, reverse=True)
+        if contours_any:
+            x, y, bw, bh = cv2.boundingRect(contours_any[0])
+            if bw > 4 and bh > 4:
+                candidates.append(_to_box(x, y, bw, bh, rank=1.0))
+
+    top_boxes = []
+    for box in candidates[:max_boxes]:
+        box.pop("_rank", None)
+        top_boxes.append(box)
+    return top_boxes
+
+
+def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5, max_findings=6):
+    """Run single-model or dual-resolution ensemble inference + Grad-CAM++ localization."""
+    t0 = time.perf_counter()
+    active_mode, active_keys, model_label = _resolve_active_models(model_mode)
+
+    with _MODEL_LOCK:
+        tensors = {}
+        per_model_preds = {}
+        orig_hw = None
+        crop_box = None
+
+        for key in active_keys:
+            res = MODEL_SPECS[key]["resolution"]
+            t_img, orig_hw, crop_box = _preprocess_image(image_path, res)
+            tensors[key] = t_img
+            per_model_preds[key] = _predict_single_model(key, t_img)
+
+        # Fuse calibrated probabilities over valid labels (automatically skipping ResNet NaN thresholds)
+        all_pathologies = set()
+        for preds in per_model_preds.values():
+            all_pathologies.update(preds.keys())
+
+        fused_by_disease = {}
+        for pathology in all_pathologies:
+            num = 0.0
+            den = 0.0
+            model_scores = {}
+            model_indices = {}
+            for key in active_keys:
+                if pathology in per_model_preds[key]:
+                    prob, idx = per_model_preds[key][pathology]
+                    w = MODEL_SPECS[key]["weight"]
+                    num += prob * w
+                    den += w
+                    model_scores[key] = round(prob, 4)
+                    model_indices[key] = idx
+            if den == 0:
+                continue
+
+            fused_prob = num / den
+            mapped = CLASS_MAPPING.get(pathology, pathology)
+
+            # Combine Nodule and Mass by keeping the stronger signal
+            existing = fused_by_disease.get(mapped)
+            if existing is None or fused_prob > existing["confidence"]:
+                fused_by_disease[mapped] = {
+                    "disease": mapped,
+                    "rawPathology": pathology,
+                    "confidence": float(fused_prob),
+                    "modelScores": model_scores,
+                    "modelIndices": model_indices,
+                }
+
+        selected = [v for v in fused_by_disease.values() if v["confidence"] >= confidence_threshold]
+        is_borderline = False
+        if not selected and fused_by_disease:
+            top_item = max(fused_by_disease.values(), key=lambda v: v["confidence"])
+            if top_item["confidence"] >= 0.35:
+                selected = [top_item]
+                is_borderline = True
+
+        selected.sort(key=lambda v: v["confidence"], reverse=True)
+        selected = selected[:max_findings]
+
+        # Build Grad-CAM++ heatmaps & contour bounding boxes at capped working resolution (fast!)
+        work_hw, work_scale = _compute_work_hw(orig_hw, max_side=768)
+        combined_cam = np.zeros(work_hw, dtype=np.float32)
+        detections = []
+        for det in selected:
+            cam_parts = []
+            cam_weights = []
+            for key in active_keys:
+                if key in det["modelIndices"]:
+                    cam_small = _compute_gradcam_pp(key, tensors[key], det["modelIndices"][key])
+                    cam_work = _map_cam_to_work_image(cam_small, work_hw, crop_box, work_scale)
+                    cam_parts.append(cam_work)
+                    cam_weights.append(MODEL_SPECS[key]["weight"])
+
+            if cam_parts:
+                w_sum = sum(cam_weights)
+                fused_cam = sum(c * w for c, w in zip(cam_parts, cam_weights)) / w_sum
+                cmax = float(fused_cam.max())
+                if cmax > 1e-6:
+                    fused_cam /= cmax
+                boxes = _extract_bounding_boxes(fused_cam, orig_hw=orig_hw, max_boxes=2)
+                # Weight into global heatmap by confidence so dominant pathologies lead visually
+                combined_cam = np.maximum(combined_cam, fused_cam * min(1.0, det["confidence"] + 0.15))
+            else:
+                boxes = []
+
+            detections.append(
+                {
+                    "disease": det["disease"],
+                    "confidence": round(float(det["confidence"]), 4),
+                    "borderline": is_borderline,
+                    "location": get_anatomical_location(det["disease"]),
+                    "modelScores": det["modelScores"],
+                    "bboxes": boxes,
+                    "recommendations": get_disease_recommendations(det["disease"]),
+                }
+            )
+
+        # Normalize global combined heatmap
+        cmax = float(combined_cam.max())
+        if cmax > 1e-6:
+            combined_cam /= cmax
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "detections": detections,
+        "combinedHeatmap": combined_cam,
+        "modelMode": active_mode,
+        "modelLabel": model_label,
+        "device": DEVICE_NAME,
+        "inferenceMs": elapsed_ms,
+        "localizationMethod": "Grad-CAM++ (weakly-supervised attention)",
+    }
+
+
+def _resize_for_display(img, max_height=760):
+    h, w = img.shape[:2]
+    if h <= max_height:
+        return img
+    scale = max_height / float(h)
+    return cv2.resize(img, (int(w * scale), max_height), interpolation=cv2.INTER_AREA)
+
+
+def _draw_label_pill(canvas, text, x, y, color_bgr, font_scale=0.58, thickness=1):
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (tw, th), baseline = cv2.getTextSize(text, font, font_scale, thickness)
+    pad = 5
+    h, w = canvas.shape[:2]
+    px1 = max(0, min(x, w - tw - pad * 2 - 1))
+    py2 = max(th + pad * 2, y)
+    py1 = max(0, py2 - th - pad * 2)
+    px2 = min(w - 1, px1 + tw + pad * 2)
+    cv2.rectangle(canvas, (px1, py1), (px2, py2), color_bgr, -1)
+    cv2.putText(canvas, text, (px1 + pad, py2 - pad - baseline // 2), font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+
+def render_visualizations(
+    image_path,
+    detections,
+    combined_heatmap,
+    annotated_path,
+    heatmap_path,
+    composite_path,
+    model_label="",
+    device_name="",
+    inference_ms=0.0,
+):
+    """Render annotated bounding-box view, Grad-CAM++ heatmap overlay, and side-by-side composite."""
+    base = cv2.imread(image_path)
+    if base is None:
+        raise ValueError(f"Could not load image with OpenCV: {image_path}")
+
+    h, w = base.shape[:2]
+    # Ensure grayscale-clean BGR base
+    gray = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY)
+    base_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    # Scale smoothly to display resolution first so box strokes & labels stay crisp and compact
+    disp_h = min(h, 760)
+    scale = disp_h / float(h)
+    disp_w = int(round(w * scale))
+
+    annotated = cv2.resize(base_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+    heatmap_overlay = annotated.copy()
+
+    # 1. Grad-CAM++ Heatmap Overlay (TURBO colormap masked cleanly over active zones)
+    if combined_heatmap is not None and float(combined_heatmap.max()) > 0.01:
+        hm_disp = cv2.resize(combined_heatmap, (disp_w, disp_h), interpolation=cv2.INTER_CUBIC)
+        hm_u8 = np.clip(hm_disp * 255.0, 0, 255).astype(np.uint8)
+        hm_color = cv2.applyColorMap(hm_u8, cv2.COLORMAP_TURBO)
+        alpha = np.clip((hm_disp - 0.12) / 0.88, 0.0, 1.0) * 0.52
+        alpha_3 = alpha[..., None]
+        heatmap_overlay = (
+            heatmap_overlay.astype(np.float32) * (1.0 - alpha_3)
+            + hm_color.astype(np.float32) * alpha_3
+        ).astype(np.uint8)
+    else:
+        _draw_label_pill(heatmap_overlay, "No high-activation abnormality regions", 16, 40, (70, 130, 50), 0.55, 1)
+
+    # 2. Bounding Boxes + Confidence Labels
+    box_count = 0
+    if not detections:
+        _draw_label_pill(annotated, "No significant findings (>=50% threshold)", 16, 40, (70, 130, 50), 0.55, 1)
+    else:
+        for i, det in enumerate(detections):
+            color = BOX_PALETTE_BGR[i % len(BOX_PALETTE_BGR)]
+            disease = det["disease"]
+            conf_pct = f"{det['confidence'] * 100:.1f}%"
+            for b_idx, box in enumerate(det.get("bboxes", [])):
+                x1 = int(round(box["x1"] * scale))
+                y1 = int(round(box["y1"] * scale))
+                x2 = int(round(box["x2"] * scale))
+                y2 = int(round(box["y2"] * scale))
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+                lbl = f"{disease} {conf_pct}" if b_idx == 0 else f"{disease} #{b_idx + 1}"
+                _draw_label_pill(annotated, lbl, x1, max(24, y1 - 2), color, 0.50, 1)
+                box_count += 1
+
+    # Save individual views (PNG)
+    cv2.imwrite(annotated_path, annotated)
+    cv2.imwrite(heatmap_path, heatmap_overlay)
+
+    # 3. Side-by-side Composite Panel with Header & Footer Bar
+    gap = 12
+    header_h = 46
+    footer_h = 34
+    comp_w = disp_w * 2 + gap * 3
+    comp_h = disp_h + header_h + footer_h + gap
+    composite = np.full((comp_h, comp_w, 3), (36, 47, 54), dtype=np.uint8)
+
+    composite[header_h : header_h + disp_h, gap : gap + disp_w] = annotated
+    composite[header_h : header_h + disp_h, gap * 2 + disp_w : gap * 2 + disp_w * 2] = heatmap_overlay
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(
+        composite,
+        f"Bounding Boxes ({box_count} region{'s' if box_count != 1 else ''})",
+        (gap + 8, 30),
+        font,
+        0.65,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        composite,
+        "Grad-CAM++ Heatmap Overlay",
+        (gap * 2 + disp_w + 8, 30),
+        font,
+        0.65,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+    # Subtle colorbar inside footer right (Low on left/blue, High on right/red)
+    cb_w = min(140, max(90, disp_w // 3))
+    cb_h = 12
+    cb_x = comp_w - gap - cb_w - 38
+    cb_y = header_h + disp_h + 15
+    grad = np.linspace(0, 255, cb_w, dtype=np.uint8)[None, :]
+    cb = cv2.applyColorMap(np.repeat(grad, cb_h, axis=0), cv2.COLORMAP_TURBO)
+    composite[cb_y : cb_y + cb_h, cb_x : cb_x + cb_w] = cb
+    cv2.putText(composite, "Low", (cb_x - 30, cb_y + 10), font, 0.40, (210, 220, 226), 1, cv2.LINE_AA)
+    cv2.putText(composite, "High", (cb_x + cb_w + 6, cb_y + 10), font, 0.40, (210, 220, 226), 1, cv2.LINE_AA)
+
+    footer_text = f"{model_label} | {device_name} | {inference_ms:.0f} ms | Grad-CAM++"
+    max_footer_px = max(120, cb_x - 50 - gap)
+    fscale = 0.44
+    (fw, _), _ = cv2.getTextSize(footer_text, font, fscale, 1)
+    if fw > max_footer_px:
+        fscale = 0.36
+        (fw, _), _ = cv2.getTextSize(footer_text, font, fscale, 1)
+        if fw > max_footer_px:
+            footer_text = f"{device_name} | {inference_ms:.0f} ms | Grad-CAM++ localization"
+    cv2.putText(
+        composite,
+        footer_text,
+        (gap + 4, header_h + disp_h + 25),
+        font,
+        fscale,
+        (210, 232, 240),
+        1,
+        cv2.LINE_AA,
+    )
+
+    cv2.imwrite(composite_path, composite)
+    return box_count
+
+
+def get_disease_recommendations(disease):
+    recommendations = {
+        "Aortic enlargement": [
+            "Cardiac evaluation recommended",
+            "Consider echocardiogram",
+            "Monitor blood pressure",
+        ],
+        "Atelectasis": [
+            "Chest physiotherapy may be beneficial",
+            "Follow-up imaging to monitor resolution",
+            "Evaluate for underlying causes",
+        ],
+        "Cardiomegaly": [
+            "Complete cardiac workup recommended",
+            "Evaluate for underlying heart conditions",
+            "Consider ECG and echocardiogram",
+            "Monitor blood pressure and symptoms",
+        ],
+        "Consolidation": [
+            "Evaluate for infectious vs non-infectious pneumonia",
+            "Follow-up chest X-ray recommended",
+            "Monitor respiratory status and consider sputum culture",
+        ],
+        "Pleural effusion": [
+            "Evaluate for underlying cause",
+            "Consider ultrasound or thoracentesis if clinically indicated",
+            "Monitor respiratory status and follow-up imaging",
+        ],
+        "Pulmonary Edema": [
+            "Assess cardiac function and volume status",
+            "Consider diuretic therapy if clinically indicated",
+            "Evaluate renal function",
+        ],
+        "Pneumothorax": [
+            "Urgent clinical evaluation (chest tube if large/tension)",
+            "Monitor oxygen saturation continuously",
+            "Serial chest X-rays recommended",
+        ],
+        "Infiltration": [
+            "Correlate clinically for infection or inflammation",
+            "Monitor temperature and white blood cell count",
+            "Follow-up imaging to track resolution",
+        ],
+        "Emphysema": [
+            "Smoking/exposure cessation counseling",
+            "Pulmonary function tests (PFTs)",
+            "Consider bronchodilator therapy / pulmonary rehab",
+        ],
+        "Pneumonia": [
+            "Correlate with fever, cough, and labs",
+            "Consider empiric antibiotic therapy if clinically confirmed",
+            "Follow-up chest radiograph after treatment",
+        ],
+        "Nodule-Mass": [
+            "Compare with prior chest imaging",
+            "Consider CT chest for further characterization",
+            "Pulmonology referral if suspicious",
+        ],
+        "Lung Lesion": [
+            "Consider CT chest for further evaluation",
+            "Compare with prior radiographs",
+        ],
+        "Lung Opacity": [
+            "Evaluate infectious vs non-infectious etiology",
+            "Follow-up imaging to ensure resolution",
+        ],
+        "Fracture": [
+            "Correlate with trauma history and localized tenderness",
+            "Consider dedicated rib/bone views or CT if indicated",
+        ],
+        "Hernia": [
+            "Correlate with GI/respiratory symptoms",
+            "Consider lateral view or CT chest if symptomatic",
+        ],
+        "Pleural thickening": [
+            "Document occupational exposure history (dust/asbestos)",
+            "CT chest if symptomatic or progressive",
+        ],
+        "Pulmonary fibrosis": [
+            "Refer to pulmonologist",
+            "PFTs to assess restrictive pattern",
+            "High-resolution CT (HRCT) chest",
+        ],
+        "Enlarged Cardiomediastinum": [
+            "Evaluate mediastinal contours with PA/lateral view or CT",
+            "Correlate with cardiac and vascular history",
+        ],
+    }
+    dl = disease.lower()
+    for key, val in recommendations.items():
+        if key.lower() == dl:
+            return val
+    return ["Clinical correlation recommended"]
+
+
+def get_anatomical_location(disease):
+    locations = {
+        "Aortic enlargement": "Mediastinum - Aortic region",
+        "Atelectasis": "Dependent portions of lung fields",
+        "Calcification": "Variable locations in lung fields",
+        "Cardiomegaly": "Cardiac silhouette",
+        "Consolidation": "Lung parenchyma (focal/lobar)",
+        "ILD": "Bilateral lung fields",
+        "Infiltration": "Variable lung parenchyma",
+        "Lung Opacity": "Variable locations in lung fields",
+        "Lung Lesion": "Focal area in lung fields",
+        "Nodule-Mass": "Focal area in lung fields",
+        "Other lesion": "Variable location",
+        "Pleural effusion": "Pleural space / costophrenic angles",
+        "Pleural thickening": "Pleural surfaces / apices",
+        "Pneumothorax": "Pleural space / peripheral lung edge",
+        "Pulmonary fibrosis": "Bilateral interstitial lung fields",
+        "Pulmonary Edema": "Bilateral perihilar / lower lung zones",
+        "Emphysema": "Bilateral hyperinflated lung fields",
+        "Pneumonia": "Focal or multifocal lung parenchyma",
+        "Enlarged Cardiomediastinum": "Mediastinum / cardiac silhouette",
+        "Hernia": "Diaphragmatic / retrocardiac region",
+        "Fracture": "Thoracic osseous structures (ribs/clavicle)",
+    }
+    return locations.get(disease, "Location not specified")
+
+
+def generate_medical_report(
+    image_path,
+    detections,
+    patient_id="Unknown",
+    model_label="",
+    device_name="",
+    inference_ms=0.0,
+    patient_meta=None,
+):
+    meta = patient_meta or {}
+    current_date = meta.get("examDate") or datetime.datetime.now().strftime("%Y-%m-%d")
+    patient_name = meta.get("patientName", "N/A")
+    age = meta.get("age", "N/A")
+    gender = meta.get("gender", "N/A")
+
+    lines = [
+        "=" * 80,
+        "                    RESPIGUARD AI — CHEST X-RAY REPORT",
+        "=" * 80,
+        f"PATIENT ID:   {patient_id}    NAME: {patient_name}",
+        f"AGE / GENDER: {age} / {gender}    EXAM DATE: {current_date}",
+        f"IMAGE:        {os.path.basename(image_path)}",
+        f"MODEL:        {model_label}",
+        f"HARDWARE:     {device_name} ({inference_ms:.0f} ms)",
+        "LOCALIZATION: Grad-CAM++ weakly-supervised heatmaps & bounding boxes",
+        "",
+        "=" * 80,
+        "FINDINGS:",
+        "=" * 80,
+    ]
+
+    if detections:
+        for det in detections:
+            disease = det["disease"]
+            conf = det["confidence"]
+            note = " [borderline <50%]" if det.get("borderline") else ""
+            lines.append(f"\n{disease.upper()}{note}:")
+            lines.append(f"- Calibrated Confidence: {conf * 100:.1f}% ({conf:.2f})")
+            if det.get("modelScores"):
+                scores_str = ", ".join(
+                    f"{k}={v * 100:.1f}%" for k, v in det["modelScores"].items()
+                )
+                lines.append(f"- Model Agreement:       {scores_str}")
+            lines.append(f"- Typical Region:        {det['location']}")
+            boxes = det.get("bboxes", [])
+            if boxes:
+                b_str = "; ".join(
+                    f"[{b['x1']},{b['y1']},{b['x2']},{b['y2']}] ({b['areaPct']}% area)"
+                    for b in boxes
+                )
+                lines.append(f"- Grad-CAM++ Boxes:      {b_str}")
+            else:
+                lines.append("- Grad-CAM++ Boxes:      Diffuse / below contour threshold")
+    else:
+        lines.append("No significant findings detected above the 50% calibrated operating threshold.")
+
+    lines.extend(["", "=" * 80, "IMPRESSION:", "=" * 80])
+    if detections:
+        primary = detections[0]
+        p_conf = primary["confidence"]
+        conf_lvl = "high" if p_conf >= 0.75 else "moderate" if p_conf >= 0.5 else "borderline"
+        summary = (
+            f"Primary AI finding: {primary['disease'].upper()} "
+            f"({conf_lvl} calibrated score: {p_conf * 100:.1f}%), typically involving the "
+            f"{primary['location'].lower()}."
+        )
+        if len(detections) > 1:
+            others = ", ".join(
+                f"{d['disease']} ({d['confidence'] * 100:.1f}%)" for d in detections[1:]
+            )
+            summary += f" Additional detected findings: {others}."
+        summary += (
+            " Highlighted bounding boxes and Grad-CAM++ heatmaps show attention regions "
+            "derived from weakly-supervised classification gradients and require clinical "
+            "correlation by a qualified radiologist or physician."
+        )
+        lines.append(summary)
+    else:
+        lines.append(
+            "Chest radiograph shows no pathology exceeding calibrated detection thresholds. "
+            "Routine clinical follow-up is recommended if symptoms persist."
+        )
+
+    lines.extend(["", "=" * 80, "RECOMMENDATIONS:", "=" * 80])
+    if detections:
+        for det in detections:
+            lines.append(f"\nFor {det['disease'].upper()}:")
+            for idx, rec in enumerate(det.get("recommendations", []), 1):
+                lines.append(f"  {idx}. {rec}")
+    else:
+        lines.append("  1. Correlate with patient symptoms and occupational exposure history.")
+
+    lines.extend(
+        [
+            "",
+            "=" * 80,
+            "Computer-generated preliminary report — NOT a standalone medical diagnosis.",
+            "=" * 80,
+        ]
+    )
+    return "\n".join(lines)
+
+
+def generate_pdf_report(
+    composite_path,
+    detections,
+    patient_id="Unknown",
+    patient_meta=None,
+    model_label="",
+    device_name="",
+    inference_ms=0.0,
+    pdf_path=None,
+):
+    meta = patient_meta or {}
+    doc = SimpleDocTemplate(
+        pdf_path,
+        pagesize=A4,
+        rightMargin=36,
+        leftMargin=36,
+        topMargin=32,
+        bottomMargin=32,
+    )
+    styles = getSampleStyleSheet()
+    elements = []
+
+    banner_style = ParagraphStyle(
+        "Banner",
+        parent=styles["Heading1"],
+        textColor=colors.white,
+        fontSize=17,
+        spaceAfter=2,
+    )
+    sub_style = ParagraphStyle(
+        "SubBanner",
+        parent=styles["Normal"],
+        textColor=colors.HexColor("#d4f1f9"),
+        fontSize=9,
+    )
+    section_style = ParagraphStyle(
+        "Section",
+        parent=styles["Heading2"],
+        textColor=colors.HexColor("#105c70"),
+        fontSize=12,
+        spaceBefore=10,
+        spaceAfter=5,
+    )
+    small_style = ParagraphStyle(
+        "Small",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor("#243b45"),
+    )
+
+    # Header banner
+    banner_tbl = Table(
+        [
+            [
+                Paragraph("RespiGuard AI — Thoracic Imaging Report", banner_style),
+            ],
+            [
+                Paragraph(
+                    f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  |  "
+                    f"Model: {model_label}  |  {device_name} ({inference_ms:.0f} ms)",
+                    sub_style,
+                )
+            ],
+        ],
+        colWidths=[7.25 * inch],
+    )
+    banner_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#105c70")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 14),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 14),
+                ("TOPPADDING", (0, 0), (0, 0), 10),
+                ("BOTTOMPADDING", (0, 1), (0, 1), 10),
+            ]
+        )
+    )
+    elements.append(banner_tbl)
+    elements.append(Spacer(1, 10))
+
+    # Metadata grid
+    meta_rows = [
+        [
+            Paragraph(f"<b>Patient ID:</b> {patient_id}", small_style),
+            Paragraph(f"<b>Name:</b> {meta.get('patientName', 'N/A')}", small_style),
+            Paragraph(f"<b>Age / Gender:</b> {meta.get('age', 'N/A')} / {meta.get('gender', 'N/A')}", small_style),
+        ],
+        [
+            Paragraph(f"<b>Exam Date:</b> {meta.get('examDate', 'N/A')}", small_style),
+            Paragraph(f"<b>Doctor:</b> {meta.get('doctorName', 'N/A')}", small_style),
+            Paragraph("<b>Localization:</b> Grad-CAM++ Boxes", small_style),
+        ],
+    ]
+    meta_tbl = Table(meta_rows, colWidths=[2.3 * inch, 2.55 * inch, 2.4 * inch])
+    meta_tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f0f8fa")),
+                ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#bceaf6")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#dceef4")),
+                ("PADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elements.append(meta_tbl)
+    elements.append(Spacer(1, 10))
+
+    # Embedded side-by-side image preserving aspect ratio
+    elements.append(Paragraph("Annotated Bounding Boxes & Grad-CAM++ Heatmap", section_style))
+    if composite_path and os.path.exists(composite_path):
+        img_cv = cv2.imread(composite_path)
+        if img_cv is not None:
+            ih, iw = img_cv.shape[:2]
+            max_w = 7.25 * inch
+            max_h = 3.9 * inch
+            aspect = iw / float(ih)
+            draw_w = max_w
+            draw_h = draw_w / aspect
+            if draw_h > max_h:
+                draw_h = max_h
+                draw_w = draw_h * aspect
+            elements.append(RLImage(composite_path, width=draw_w, height=draw_h))
+    elements.append(Spacer(1, 8))
+
+    # Findings table
+    elements.append(Paragraph("AI Findings & Localization Summary", section_style))
+    if detections:
+        table_data = [["Pathology", "Confidence", "Model Scores", "Region", "Grad-CAM++ Boxes"]]
+        for det in detections:
+            scores_txt = "\n".join(
+                f"{k}: {v * 100:.1f}%" for k, v in det.get("modelScores", {}).items()
+            )
+            boxes = det.get("bboxes", [])
+            box_txt = (
+                "\n".join(f"[{b['x1']},{b['y1']},{b['x2']},{b['y2']}]" for b in boxes)
+                if boxes
+                else "Diffuse"
+            )
+            lbl = det["disease"] + ("*" if det.get("borderline") else "")
+            table_data.append(
+                [
+                    Paragraph(f"<b>{lbl}</b>", small_style),
+                    Paragraph(f"{det['confidence'] * 100:.1f}%", small_style),
+                    Paragraph(scores_txt.replace("\n", "<br/>"), small_style),
+                    Paragraph(det["location"], small_style),
+                    Paragraph(box_txt.replace("\n", "<br/>"), small_style),
+                ]
+            )
+        ftbl = Table(
+            table_data,
+            colWidths=[1.35 * inch, 0.8 * inch, 1.45 * inch, 1.75 * inch, 1.9 * inch],
+            repeatRows=1,
+        )
+        ftbl.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#105c70")),
+                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                    ("FONTSIZE", (0, 0), (-1, 0), 8.5),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4fafc")]),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("PADDING", (0, 0), (-1, -1), 5),
+                ]
+            )
+        )
+        elements.append(ftbl)
+    else:
+        elements.append(
+            Paragraph(
+                "No pathologies exceeded the calibrated 50% operating threshold.",
+                styles["Normal"],
+            )
+        )
+
+    # Recommendations
+    elements.append(Spacer(1, 8))
+    elements.append(Paragraph("Clinical Recommendations", section_style))
+    if detections:
+        for det in detections[:4]:
+            recs = " • ".join(det.get("recommendations", []))
+            elements.append(Paragraph(f"<b>{det['disease']}:</b> {recs}", small_style))
+            elements.append(Spacer(1, 3))
+    else:
+        elements.append(
+            Paragraph(
+                "Routine follow-up recommended. Correlate with symptoms and prior imaging.",
+                small_style,
+            )
+        )
+
+    # Disclaimer
+    elements.append(Spacer(1, 10))
+    disclaimer_style = ParagraphStyle(
+        "Disclaimer",
+        parent=styles["Normal"],
+        fontSize=7.8,
+        textColor=colors.HexColor("#475569"),
+        leading=10,
+    )
+    elements.append(
+        Paragraph(
+            "<b>Note on Localization & AI Assistance:</b> Bounding boxes and heatmaps are "
+            "generated via weakly-supervised Grad-CAM++ attention gradients (not radiologist-labeled "
+            "detection boxes). Findings are preliminary decision-support outputs and require "
+            "verification by a qualified physician.",
+            disclaimer_style,
+        )
+    )
+
+    doc.build(elements)
+    return pdf_path
+
+
+def run_model(
+    image_path,
+    patient_id="Unknown",
+    report_uid=None,
+    model_mode="ensemble",
+    patient_meta=None,
+    output_dir=None,
+):
+    base_dir = os.path.abspath(os.path.dirname(__file__))
+    out_dir = output_dir or os.path.join(base_dir, "temp_images")
+    os.makedirs(out_dir, exist_ok=True)
+    uid = report_uid or str(patient_id)
+
+    pred = predict_disease(image_path, model_mode=model_mode)
+    detections = pred["detections"]
+    combined_hm = pred["combinedHeatmap"]
+
+    annotated_path = os.path.join(out_dir, f"{uid}_annotated.png")
+    heatmap_path = os.path.join(out_dir, f"{uid}_heatmap.png")
+    composite_path = os.path.join(out_dir, f"{uid}_composite.png")
+    txt_path = os.path.join(out_dir, f"{uid}_report.txt")
+    pdf_path = os.path.join(out_dir, f"{uid}_report.pdf")
+
+    box_count = render_visualizations(
+        image_path,
+        detections,
+        combined_hm,
+        annotated_path=annotated_path,
+        heatmap_path=heatmap_path,
+        composite_path=composite_path,
+        model_label=pred["modelLabel"],
+        device_name=pred["device"],
+        inference_ms=pred["inferenceMs"],
+    )
+
+    report = generate_medical_report(
+        image_path,
+        detections,
+        patient_id=patient_id,
+        model_label=pred["modelLabel"],
+        device_name=pred["device"],
+        inference_ms=pred["inferenceMs"],
+        patient_meta=patient_meta,
+    )
+    with open(txt_path, "w", encoding="utf-8") as f:
+        f.write(report)
+
+    generate_pdf_report(
+        composite_path,
+        detections,
+        patient_id=patient_id,
+        patient_meta=patient_meta,
+        model_label=pred["modelLabel"],
+        device_name=pred["device"],
+        inference_ms=pred["inferenceMs"],
+        pdf_path=pdf_path,
+    )
+
+    primary_diagnosis = detections[0]["disease"] if detections else "No significant findings"
+    confidence_score = round(detections[0]["confidence"], 4) if detections else 0.0
+
+    return {
+        "text": report,
+        "pdfPath": pdf_path,
+        "annotatedPath": annotated_path,
+        "heatmapPath": heatmap_path,
+        "compositePath": composite_path,
+        "txtPath": txt_path,
+        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "detections": detections,
+        "primaryDiagnosis": primary_diagnosis,
+        "confidenceScore": confidence_score,
+        "modelMode": pred["modelMode"],
+        "modelLabel": pred["modelLabel"],
+        "device": pred["device"],
+        "inferenceMs": pred["inferenceMs"],
+        "boxCount": box_count,
+        "localizationMethod": pred["localizationMethod"],
+    }
+
+
+if os.environ.get("RESPIGUARD_SKIP_WARMUP", "false").lower() != "true":
+    _warmup_models()

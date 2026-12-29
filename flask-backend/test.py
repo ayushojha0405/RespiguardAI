@@ -90,11 +90,14 @@ MODEL_SPECS = {
 
 MODELS = {}
 MODEL_ERRORS = {}
+SEG_MODEL = None
+SEG_TARGET_IDX = {}
+ENABLE_SEG_MASK = os.environ.get("RESPIGUARD_ENABLE_SEG_MASK", "true").lower() != "false"
 
 
 def _load_models():
-    """Load ResNet-50 (512px) and DenseNet-121 (224px) with graceful fallback."""
-    global MODELS, MODEL_ERRORS
+    """Load ResNet-50 (512px), DenseNet-121 (224px), and optional PSPNet thorax segmenter."""
+    global MODELS, MODEL_ERRORS, SEG_MODEL, SEG_TARGET_IDX
     try:
         print("[RespiGuard] Loading torchxrayvision resnet50-res512-all...")
         rn = xrv.models.ResNet(weights="resnet50-res512-all").to(DEVICE)
@@ -115,13 +118,25 @@ def _load_models():
         MODEL_ERRORS["densenet121"] = str(exc)
         print(f"[RespiGuard] Failed to load densenet121-res224-all: {exc}")
 
+    if ENABLE_SEG_MASK:
+        try:
+            print("[RespiGuard] Loading PSPNet chest segmentation model...")
+            seg = xrv.baseline_models.chestx_det.PSPNet().to(DEVICE)
+            seg.eval()
+            SEG_MODEL = seg
+            SEG_TARGET_IDX = {name: i for i, name in enumerate(seg.targets)}
+            print("[RespiGuard] PSPNet thorax segmentation ready.")
+        except Exception as exc:
+            MODEL_ERRORS["pspnet_seg"] = str(exc)
+            print(f"[RespiGuard] PSPNet unavailable ({exc}); will use elliptical thorax fallback.")
+
 
 _load_models()
 
 
 def _warmup_models():
     """Run one tiny dummy forward pass on CUDA so cuDNN autotuning finishes at startup."""
-    if DEVICE.type != "cuda" or not MODELS:
+    if DEVICE.type != "cuda" or (not MODELS and SEG_MODEL is None):
         return
     with _MODEL_LOCK:
         for key in MODELS:
@@ -134,6 +149,15 @@ def _warmup_models():
                 print(f"[RespiGuard] CUDA warmup complete for {key} ({res}x{res}).")
             except Exception as exc:
                 print(f"[RespiGuard] Warmup skipped for {key}: {exc}")
+        if SEG_MODEL is not None:
+            try:
+                dummy_seg = torch.zeros((1, 1, 512, 512), dtype=torch.float32, device=DEVICE)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+                    _ = SEG_MODEL(dummy_seg)
+                torch.cuda.synchronize()
+                print("[RespiGuard] CUDA warmup complete for PSPNet (512x512).")
+            except Exception as exc:
+                print(f"[RespiGuard] Warmup skipped for PSPNet: {exc}")
 
 
 def get_model_status():
@@ -143,6 +167,7 @@ def get_model_status():
         "deviceName": DEVICE_NAME,
         "cudaAvailable": torch.cuda.is_available(),
         "loadedModels": loaded,
+        "thoraxSegmentation": "pspnet" if SEG_MODEL is not None else "elliptical_fallback",
         "errors": MODEL_ERRORS,
         "defaultMode": "ensemble" if len(loaded) == 2 else (loaded[0] if loaded else "unavailable"),
         "availableModes": [
@@ -150,7 +175,7 @@ def get_model_status():
             {"id": "resnet50", "label": "ResNet-50 (512x512, high-res)", "available": "resnet50" in MODELS},
             {"id": "densenet121", "label": "DenseNet-121 (224x224, baseline)", "available": "densenet121" in MODELS},
         ],
-        "localizationMethod": "Grad-CAM++ weakly-supervised heatmaps & contour bounding boxes",
+        "localizationMethod": "Thorax-masked Grad-CAM++ heatmaps & contour bounding boxes",
         "pathologiesCount": 18,
     }
 
@@ -553,6 +578,85 @@ def _draw_detection_boxes(canvas, det, color, scale):
     return drawn
 
 
+def _elliptical_thorax_mask_crop(side=512):
+    yy, xx = np.ogrid[:side, :side]
+    cx, cy = side * 0.50, side * 0.48
+    rx, ry = side * 0.40, side * 0.43
+    dist = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+    mask = (dist <= 1.0).astype(np.float32)
+    k = max(15, int(side * 0.06) | 1)
+    return cv2.GaussianBlur(mask, (k, k), 0)
+
+
+def _compute_thorax_mask_work(image_path, tensors, work_hw, crop_box_orig, work_scale, prob_thresh=0.30):
+    """Build soft-feathered thoracic cavity mask (PSPNet convex hull + dilation, elliptical fallback)."""
+    work_h, work_w = work_hw
+    x0, y0, side = crop_box_orig
+    wx0 = int(round(x0 * work_scale))
+    wy0 = int(round(y0 * work_scale))
+    wside = max(8, int(round(side * work_scale)))
+    wx2 = min(work_w, wx0 + wside)
+    wy2 = min(work_h, wy0 + wside)
+    cw, ch = max(1, wx2 - wx0), max(1, wy2 - wy0)
+
+    mask_crop = None
+    source = "elliptical_fallback"
+
+    if SEG_MODEL is not None:
+        try:
+            if "resnet50" in tensors:
+                seg_t = tensors["resnet50"]
+            else:
+                seg_t, _, _ = _preprocess_image(image_path, 512)
+            with torch.no_grad():
+                if DEVICE.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        seg_logits = SEG_MODEL(seg_t)
+                    seg_probs = torch.sigmoid(seg_logits.float())[0].cpu().numpy()
+                else:
+                    seg_probs = torch.sigmoid(SEG_MODEL(seg_t))[0].cpu().numpy()
+
+            core_names = [
+                "Left Lung",
+                "Right Lung",
+                "Left Hilus Pulmonis",
+                "Right Hilus Pulmonis",
+                "Heart",
+                "Aorta",
+                "Mediastinum",
+                "Weasand",
+            ]
+            valid_idx = [SEG_TARGET_IDX[n] for n in core_names if n in SEG_TARGET_IDX]
+            if valid_idx:
+                union_prob = np.maximum.reduce([seg_probs[i] for i in valid_idx])
+                binary = (union_prob >= prob_thresh).astype(np.uint8)
+                coverage = float(binary.mean())
+                if 0.12 <= coverage <= 0.92:
+                    # Convex hull covers central mediastinum/retrocardiac/hila without bleeding into arms
+                    pts = cv2.findNonZero(binary)
+                    if pts is not None:
+                        hull = cv2.convexHull(pts)
+                        hull_mask = np.zeros_like(binary)
+                        cv2.fillConvexPoly(hull_mask, hull, 1)
+                        dk = max(13, int(512 * 0.045) | 1)
+                        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk))
+                        dilated = cv2.dilate(hull_mask, kernel, iterations=1).astype(np.float32)
+                        fk = max(15, int(512 * 0.05) | 1)
+                        mask_crop = np.clip(cv2.GaussianBlur(dilated, (fk, fk), 0), 0.0, 1.0)
+                        source = "pspnet"
+        except Exception as exc:
+            print(f"[RespiGuard] PSPNet mask failed ({exc}); using elliptical fallback.")
+
+    if mask_crop is None:
+        mask_crop = _elliptical_thorax_mask_crop(512)
+        source = "elliptical_fallback"
+
+    crop_resized = cv2.resize(mask_crop, (cw, ch), interpolation=cv2.INTER_LINEAR)
+    work_mask = np.zeros((work_h, work_w), dtype=np.float32)
+    work_mask[wy0:wy2, wx0:wx2] = np.clip(crop_resized, 0.0, 1.0)
+    return work_mask, source
+
+
 def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5, max_findings=6):
     """Run single-model or dual-resolution ensemble inference + Grad-CAM++ localization."""
     t0 = time.perf_counter()
@@ -622,6 +726,15 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
         combined_cam = np.zeros(work_hw, dtype=np.float32)
         per_pathology_cams = {}
         detections = []
+
+        # Run thorax segmentation only when at least 1 pathology is selected (zero overhead on clear scans)
+        if selected:
+            thorax_mask, mask_source = _compute_thorax_mask_work(
+                image_path, tensors, work_hw, crop_box, work_scale
+            )
+        else:
+            thorax_mask, mask_source = None, "none"
+
         for det in selected:
             cam_parts = []
             cam_weights = []
@@ -635,6 +748,11 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
             if cam_parts:
                 w_sum = sum(cam_weights)
                 fused_cam = sum(c * w for c, w in zip(cam_parts, cam_weights)) / w_sum
+                if thorax_mask is not None:
+                    masked_cam = fused_cam * thorax_mask
+                    # Only apply mask if meaningful activation survives inside thorax
+                    if float(masked_cam.max()) > 1e-4:
+                        fused_cam = masked_cam
                 cmax = float(fused_cam.max())
                 if cmax > 1e-6:
                     fused_cam /= cmax
@@ -664,6 +782,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
             combined_cam /= cmax
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    mask_tag = "PSPNet thorax-masked" if mask_source == "pspnet" else "elliptical thorax-masked" if mask_source == "elliptical_fallback" else "unmasked"
     return {
         "detections": detections,
         "combinedHeatmap": combined_cam,
@@ -672,7 +791,8 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
         "modelLabel": model_label,
         "device": DEVICE_NAME,
         "inferenceMs": elapsed_ms,
-        "localizationMethod": "Grad-CAM++ (weakly-supervised attention)",
+        "maskSource": mask_source,
+        "localizationMethod": f"Grad-CAM++ ({mask_tag}, weakly-supervised)",
     }
 
 
@@ -1353,6 +1473,7 @@ def run_model(
         "device": pred["device"],
         "inferenceMs": pred["inferenceMs"],
         "boxCount": box_count,
+        "maskSource": pred.get("maskSource", "none"),
         "localizationMethod": pred["localizationMethod"],
     }
 

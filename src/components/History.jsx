@@ -148,16 +148,25 @@ const History = () => {
                   <th>Primary Finding</th>
                   <th>Confidence</th>
                   <th>Model / Boxes</th>
+                  <th>Review</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {reports.length === 0 ? (
                   <tr>
-                    <td colSpan="8" style={{ textAlign: "center" }}>No matching completed reports found</td>
+                    <td colSpan="9" style={{ textAlign: "center" }}>No matching completed reports found</td>
                   </tr>
                 ) : (
-                  reports.map((report) => (
+                  reports.map((report) => {
+                    const rvMap = {
+                      confirmed: ["Confirmed", "#dcfce7", "#166534"],
+                      false_positive: ["False Pos.", "#fee2e2", "#991b1b"],
+                      follow_up: ["Follow-Up", "#fef3c7", "#92400e"],
+                      pending: ["Pending", "#f1f5f9", "#475569"],
+                    };
+                    const [rvLabel, rvBg, rvFg] = rvMap[report.reviewStatus || "pending"] || rvMap.pending;
+                    return (
                     <tr key={report.id}>
                       <td>{report.patientId}</td>
                       <td>{report.patientName}</td>
@@ -172,6 +181,21 @@ const History = () => {
                       <td style={{ fontSize: "0.85rem" }}>
                         {report.modelMode}
                         {report.boxCount > 0 ? ` · ${report.boxCount} boxes` : ""}
+                      </td>
+                      <td>
+                        <span
+                          style={{
+                            background: rvBg,
+                            color: rvFg,
+                            padding: "3px 8px",
+                            borderRadius: "999px",
+                            fontSize: "0.78rem",
+                            fontWeight: 600,
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rvLabel}
+                        </span>
                       </td>
                       <td>
                         <div style={{ display: "flex", gap: "6px", justifyContent: "center", flexWrap: "wrap" }}>
@@ -210,7 +234,8 @@ const History = () => {
                         </div>
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

@@ -14,7 +14,7 @@ from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 import jwt
 
-from test import convert_dicom_to_png, get_model_status, run_model, validate_xray_image
+from test import convert_dicom_to_png, generate_pdf_report, get_model_status, run_model, validate_xray_image
 
 # --- Paths & App Config ---
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
@@ -106,6 +106,10 @@ class ScanHistory(db.Model):
     heatmap_image_path = db.Column(db.String(300), nullable=True)
     composite_image_path = db.Column(db.String(300), nullable=True)
     pdf_report_path = db.Column(db.String(300), nullable=True)
+    review_status = db.Column(db.String(30), nullable=True, default="pending")
+    reviewed_by = db.Column(db.String(120), nullable=True)
+    reviewer_notes = db.Column(db.Text, nullable=True)
+    reviewed_at = db.Column(db.DateTime, nullable=True)
     timestamp = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
 
@@ -148,6 +152,10 @@ def ensure_schema():
             ("annotated_image_path", "VARCHAR(300)"),
             ("heatmap_image_path", "VARCHAR(300)"),
             ("composite_image_path", "VARCHAR(300)"),
+            ("review_status", "VARCHAR(30)"),
+            ("reviewed_by", "VARCHAR(120)"),
+            ("reviewer_notes", "TEXT"),
+            ("reviewed_at", "DATETIME"),
         ],
     }
 
@@ -332,6 +340,10 @@ def _serialize_scan(scan, include_full_report=False):
         "device": scan.device_used,
         "inferenceMs": scan.inference_ms,
         "timestamp": scan.timestamp.strftime("%Y-%m-%d %H:%M:%S") if scan.timestamp else "",
+        "reviewStatus": scan.review_status or "pending",
+        "reviewedBy": scan.reviewed_by,
+        "reviewerNotes": scan.reviewer_notes or "",
+        "reviewedAt": scan.reviewed_at.strftime("%Y-%m-%d %H:%M:%S") if scan.reviewed_at else None,
         "hasPdf": bool(scan.pdf_report_path and os.path.exists(_resolve_upload_path(scan.pdf_report_path) or "")),
         "hasComposite": bool(
             scan.composite_image_path
@@ -695,6 +707,10 @@ def run_test(current_user):
         scan.heatmap_image_path = _rel_path(result["heatmapPath"])
         scan.composite_image_path = _rel_path(result["compositePath"])
         scan.pdf_report_path = _rel_path(result["pdfPath"])
+        scan.review_status = "pending"
+        scan.reviewed_by = None
+        scan.reviewer_notes = None
+        scan.reviewed_at = None
         scan.timestamp = _utcnow()
         db.session.commit()
 
@@ -733,6 +749,85 @@ def get_scan(current_user, scan_id):
     if not scan:
         return jsonify({"error": "Scan not found"}), 404
     return jsonify(_serialize_scan(scan, include_full_report=True)), 200
+
+
+VALID_REVIEW_STATUSES = {"pending", "confirmed", "false_positive", "follow_up"}
+
+
+@app.route("/api/scans/<int:scan_id>/review", methods=["PATCH"])
+@token_required
+def review_scan(current_user, scan_id):
+    try:
+        scan = db.session.get(ScanHistory, scan_id)
+        if not scan:
+            return jsonify({"error": "Scan not found"}), 404
+        if not scan.ai_prediction:
+            return jsonify({"error": "Run AI analysis before signing off on this scan."}), 400
+
+        data = request.get_json(silent=True) or {}
+        status = (data.get("status") or "").strip().lower()
+        notes = str(data.get("notes") or "").strip()[:2000]
+        if status not in VALID_REVIEW_STATUSES:
+            return (
+                jsonify(
+                    {
+                        "error": f"Invalid review status. Choose one of: {', '.join(sorted(VALID_REVIEW_STATUSES))}."
+                    }
+                ),
+                400,
+            )
+
+        now = _utcnow()
+        reviewer_name = current_user.full_name or f"Dr. {current_user.username}"
+        scan.review_status = status
+        scan.reviewer_notes = notes or None
+        if status == "pending":
+            scan.reviewed_by = None
+            scan.reviewed_at = None
+        else:
+            scan.reviewed_by = reviewer_name
+            scan.reviewed_at = now
+        db.session.commit()
+
+        # Regenerate PDF with Physician Sign-Off block (fast: reuses existing composite image)
+        pdf_abs = _resolve_upload_path(scan.pdf_report_path)
+        comp_abs = _resolve_upload_path(scan.composite_image_path)
+        if pdf_abs:
+            patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
+            doctor = db.session.get(User, scan.doctor_id) if scan.doctor_id else None
+            patient_meta = {
+                "patientId": str(scan.patient_id or "Unknown"),
+                "patientName": patient.full_name if patient else "Unknown",
+                "age": str(patient.age) if patient and patient.age is not None else "N/A",
+                "gender": patient.gender if patient and patient.gender else "Not recorded",
+                "examDate": scan.exam_date or now.strftime("%Y-%m-%d"),
+                "doctorName": doctor.username if doctor else reviewer_name,
+            }
+            review_info = {
+                "status": scan.review_status,
+                "reviewerName": scan.reviewed_by,
+                "notes": scan.reviewer_notes or "",
+                "reviewedAt": scan.reviewed_at.strftime("%Y-%m-%d %H:%M:%S UTC") if scan.reviewed_at else "",
+            }
+            try:
+                generate_pdf_report(
+                    comp_abs,
+                    _parse_detections(scan),
+                    patient_id=str(scan.patient_id or "Unknown"),
+                    patient_meta=patient_meta,
+                    model_label=scan.model_mode or "legacy",
+                    device_name=scan.device_used or "CPU",
+                    inference_ms=scan.inference_ms or 0.0,
+                    pdf_path=pdf_abs,
+                    review_info=review_info,
+                )
+            except Exception as pdf_err:
+                print(f"[RespiGuard] Failed to refresh PDF sign-off block: {pdf_err}")
+
+        return jsonify(_serialize_scan(scan, include_full_report=True)), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/scans/<int:scan_id>/artifact/<artifact_type>", methods=["GET"])

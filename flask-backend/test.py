@@ -4,6 +4,7 @@ import re
 import threading
 import time
 import warnings
+from xml.sax.saxutils import escape as xml_escape
 
 import cv2
 import numpy as np
@@ -1253,6 +1254,7 @@ def generate_pdf_report(
     device_name="",
     inference_ms=0.0,
     pdf_path=None,
+    review_info=None,
 ):
     meta = patient_meta or {}
     doc = SimpleDocTemplate(
@@ -1436,6 +1438,52 @@ def generate_pdf_report(
                 small_style,
             )
         )
+
+    # Physician Review & Sign-Off block (when signed off)
+    if review_info and review_info.get("status") and review_info.get("status") != "pending":
+        elements.append(Spacer(1, 10))
+        elements.append(Paragraph("Physician Review & Sign-Off", section_style))
+        status_meta = {
+            "confirmed": ("CONFIRMED", "#dcfce7", "#166534"),
+            "false_positive": ("FALSE POSITIVE / OVERRIDDEN", "#fee2e2", "#991b1b"),
+            "follow_up": ("FOLLOW-UP / CT RECOMMENDED", "#fef3c7", "#92400e"),
+        }
+        status_label, bg_hex, fg_hex = status_meta.get(
+            review_info["status"], (str(review_info["status"]).upper(), "#e2e8f0", "#334155")
+        )
+        reviewer = xml_escape(str(review_info.get("reviewerName") or "Physician"))
+        reviewed_at = xml_escape(str(review_info.get("reviewedAt") or ""))
+        notes_raw = str(review_info.get("notes") or "").strip()
+        notes_html = xml_escape(notes_raw).replace("\n", "<br/>") if notes_raw else "No additional notes recorded."
+
+        rev_tbl = Table(
+            [
+                [
+                    Paragraph(f"<b>Status:</b> <font color='{fg_hex}'><b>{status_label}</b></font>", small_style),
+                    Paragraph(f"<b>Reviewed By:</b> {reviewer}", small_style),
+                    Paragraph(f"<b>Signed At:</b> {reviewed_at}", small_style),
+                ],
+                [
+                    Paragraph(f"<b>Clinical Notes:</b> {notes_html}", small_style),
+                    "",
+                    "",
+                ],
+            ],
+            colWidths=[2.6 * inch, 2.45 * inch, 2.2 * inch],
+        )
+        rev_tbl.setStyle(
+            TableStyle(
+                [
+                    ("SPAN", (0, 1), (2, 1)),
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(bg_hex)),
+                    ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#f8fafc")),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor(fg_hex)),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+                    ("PADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        elements.append(rev_tbl)
 
     # Disclaimer
     elements.append(Spacer(1, 10))

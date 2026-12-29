@@ -95,6 +95,7 @@ def _fake_convert_dicom(dicom_path, out_png_path):
 
 fake_test_mod.run_model.side_effect = _fake_run_model
 fake_test_mod.convert_dicom_to_png.side_effect = _fake_convert_dicom
+fake_test_mod.generate_pdf_report.return_value = "refreshed.pdf"
 fake_test_mod.validate_xray_image.return_value = {
     "valid": True,
     "reason": None,
@@ -267,6 +268,32 @@ class RespiGuardApiTests(unittest.TestCase):
         self.assertEqual(fb.status_code, 201)
         fbs = self.client.get("/api/feedback", headers=self.headers).get_json()
         self.assertEqual(len(fbs), 1)
+
+        # Physician review sign-off workflow
+        bad_rv = self.client.patch(
+            f"/api/scans/{scan_id}/review",
+            headers=self.headers,
+            json={"status": "invalid_status"},
+        )
+        self.assertEqual(bad_rv.status_code, 400)
+
+        fake_test_mod.generate_pdf_report.reset_mock()
+        ok_rv = self.client.patch(
+            f"/api/scans/{scan_id}/review",
+            headers=self.headers,
+            json={"status": "confirmed", "notes": "Correlates with PA film & ECG."},
+        )
+        self.assertEqual(ok_rv.status_code, 200)
+        rv_data = ok_rv.get_json()
+        self.assertEqual(rv_data["reviewStatus"], "confirmed")
+        self.assertEqual(rv_data["reviewerNotes"], "Correlates with PA film & ECG.")
+        self.assertIsNotNone(rv_data["reviewedBy"])
+        self.assertIsNotNone(rv_data["reviewedAt"])
+        self.assertTrue(fake_test_mod.generate_pdf_report.called)
+        self.assertEqual(
+            fake_test_mod.generate_pdf_report.call_args.kwargs["review_info"]["status"],
+            "confirmed",
+        )
 
         # Delete cleans DB + artifacts (including per-pathology sidecars)
         dres = self.client.delete(f"/api/scans/{scan_id}", headers=self.headers)

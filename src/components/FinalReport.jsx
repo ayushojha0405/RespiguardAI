@@ -16,6 +16,10 @@ const FinalReport = () => {
   const [pathologyBlobs, setPathologyBlobs] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [reviewStatus, setReviewStatus] = useState("pending");
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState(null);
 
   useEffect(() => {
     let active = true;
@@ -32,6 +36,8 @@ const FinalReport = () => {
           const data = await res.json();
           if (!active) return;
           setScan(data);
+          setReviewStatus(data.reviewStatus || "pending");
+          setReviewNotes(data.reviewerNotes || "");
 
           const nextUrls = { composite: null, annotated: null, heatmap: null, pdf: null };
           const pairs = [
@@ -107,6 +113,45 @@ const FinalReport = () => {
     });
   };
 
+  const handleSaveReview = async (e) => {
+    e.preventDefault();
+    if (!scan?.id) return;
+    setSavingReview(true);
+    setReviewFeedback(null);
+    try {
+      const res = await apiFetch(`/api/scans/${scan.id}/review`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: reviewStatus, notes: reviewNotes }),
+      });
+      const updated = await res.json();
+      if (!res.ok) throw new Error(updated.error || "Failed to save review.");
+      setScan(updated);
+      setReviewStatus(updated.reviewStatus || "pending");
+      setReviewNotes(updated.reviewerNotes || "");
+      if (updated.pdfUrl) {
+        const refreshedPdf = await fetchBlobUrl(`${updated.pdfUrl}?t=${Date.now()}`);
+        setBlobUrls((prev) => {
+          if (prev.pdf) URL.revokeObjectURL(prev.pdf);
+          return { ...prev, pdf: refreshedPdf };
+        });
+      }
+      setReviewFeedback({ type: "success", message: "Physician review saved and PDF report updated." });
+    } catch (err) {
+      setReviewFeedback({ type: "error", message: err.message });
+    } finally {
+      setSavingReview(false);
+    }
+  };
+
+  const reviewBadgeMeta = {
+    confirmed: { label: "Confirmed", bg: "#dcfce7", color: "#166534" },
+    false_positive: { label: "False Positive", bg: "#fee2e2", color: "#991b1b" },
+    follow_up: { label: "Follow-Up / CT", bg: "#fef3c7", color: "#92400e" },
+    pending: { label: "Pending Review", bg: "#f1f5f9", color: "#475569" },
+  };
+  const badge = reviewBadgeMeta[scan?.reviewStatus || "pending"] || reviewBadgeMeta.pending;
+
   const selectedDet = (scan?.detections || []).find((d) => d.slug === selectedSlug);
   const isolatedBlobs = selectedSlug ? pathologyBlobs[selectedSlug] || {} : null;
   const activeImageUrl = selectedSlug
@@ -158,6 +203,9 @@ const FinalReport = () => {
                     Generated: {scan.timestamp}
                   </span>
                 )}
+                <span style={{ background: badge.bg, color: badge.color, padding: "6px 12px", borderRadius: "999px", fontSize: "0.85rem", fontWeight: 600 }}>
+                  Review: {badge.label}
+                </span>
               </div>
 
               {activeImageUrl && (
@@ -325,6 +373,80 @@ const FinalReport = () => {
               >
                 {scan.output}
               </pre>
+
+              {scan.id && (
+                <div style={{ background: "#fff", border: "1px solid #cbd5e1", borderRadius: "12px", padding: "20px", marginBottom: "24px" }}>
+                  <h2 style={{ color: "#105c70", fontSize: "1.1rem", marginTop: 0, marginBottom: "12px" }}>
+                    Physician Review & Sign-Off
+                  </h2>
+                  {scan.reviewedBy && (
+                    <p style={{ margin: "0 0 12px 0", fontSize: "0.85rem", color: "#475569" }}>
+                      Last signed by <strong>{scan.reviewedBy}</strong> on {scan.reviewedAt}.
+                    </p>
+                  )}
+                  {reviewFeedback && (
+                    <div
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: "6px",
+                        marginBottom: "12px",
+                        background: reviewFeedback.type === "success" ? "#dcfce7" : "#fee2e2",
+                        color: reviewFeedback.type === "success" ? "#166534" : "#991b1b",
+                        fontSize: "0.88rem",
+                      }}
+                    >
+                      {reviewFeedback.message}
+                    </div>
+                  )}
+                  <form onSubmit={handleSaveReview} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+                    <div>
+                      <label htmlFor="review-status-select" style={{ display: "block", fontWeight: 600, fontSize: "0.88rem", color: "#334155", marginBottom: "6px" }}>
+                        Clinical Disposition
+                      </label>
+                      <select
+                        id="review-status-select"
+                        value={reviewStatus}
+                        onChange={(e) => setReviewStatus(e.target.value)}
+                        style={{ padding: "8px 12px", borderRadius: "6px", border: "1px solid #cbd5e1", minWidth: "240px" }}
+                      >
+                        <option value="pending">Pending Review</option>
+                        <option value="confirmed">Confirmed Finding</option>
+                        <option value="follow_up">Follow-Up / CT Recommended</option>
+                        <option value="false_positive">False Positive / Override AI</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="review-notes" style={{ display: "block", fontWeight: 600, fontSize: "0.88rem", color: "#334155", marginBottom: "6px" }}>
+                        Physician Notes
+                      </label>
+                      <textarea
+                        id="review-notes"
+                        rows={3}
+                        value={reviewNotes}
+                        onChange={(e) => setReviewNotes(e.target.value)}
+                        placeholder="Add clinical correlation, comparison with prior studies, or next-step orders..."
+                        style={{ width: "100%", padding: "10px", borderRadius: "6px", border: "1px solid #cbd5e1", fontFamily: "inherit", fontSize: "0.9rem" }}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingReview}
+                      style={{
+                        alignSelf: "flex-start",
+                        backgroundColor: "#105c70",
+                        color: "white",
+                        border: "none",
+                        padding: "10px 18px",
+                        borderRadius: "6px",
+                        cursor: savingReview ? "not-allowed" : "pointer",
+                        fontWeight: 600,
+                      }}
+                    >
+                      {savingReview ? "Saving & Updating PDF..." : "Save Sign-Off & Update PDF"}
+                    </button>
+                  </form>
+                </div>
+              )}
 
               {blobUrls.pdf && (
                 <div style={{ marginBottom: "24px" }}>

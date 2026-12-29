@@ -11,7 +11,9 @@ const FinalReport = () => {
 
   const [scan, setScan] = useState(null);
   const [viewTab, setViewTab] = useState("composite");
+  const [selectedSlug, setSelectedSlug] = useState(null);
   const [blobUrls, setBlobUrls] = useState({ composite: null, annotated: null, heatmap: null, pdf: null });
+  const [pathologyBlobs, setPathologyBlobs] = useState({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -22,6 +24,7 @@ const FinalReport = () => {
     const load = async () => {
       setLoading(true);
       setError(null);
+      setSelectedSlug(null);
       try {
         if (scanIdParam) {
           const res = await apiFetch(`/api/scans/${scanIdParam}`);
@@ -37,19 +40,40 @@ const FinalReport = () => {
             ["heatmap", data.heatmapUrl],
             ["pdf", data.pdfUrl],
           ];
-          await Promise.all(
-            pairs.map(async ([key, url]) => {
+          const nextPathBlobs = {};
+          const tasks = pairs.map(async ([key, url]) => {
+            if (!url) return;
+            try {
+              const bUrl = await fetchBlobUrl(url);
+              created.push(bUrl);
+              nextUrls[key] = bUrl;
+            } catch {
+              // artifact may be missing for legacy scans
+            }
+          });
+
+          (data.detections || []).forEach((det) => {
+            if (!det.slug) return;
+            nextPathBlobs[det.slug] = { heatmap: null, annotated: null };
+            ["heatmap", "annotated"].forEach((kind) => {
+              const url = kind === "heatmap" ? det.heatmapUrl : det.annotatedUrl;
               if (!url) return;
-              try {
-                const bUrl = await fetchBlobUrl(url);
-                created.push(bUrl);
-                nextUrls[key] = bUrl;
-              } catch {
-                // artifact may be missing for legacy scans
-              }
-            })
-          );
-          if (active) setBlobUrls(nextUrls);
+              tasks.push(
+                fetchBlobUrl(url)
+                  .then((bUrl) => {
+                    created.push(bUrl);
+                    nextPathBlobs[det.slug][kind] = bUrl;
+                  })
+                  .catch(() => {})
+              );
+            });
+          });
+
+          await Promise.all(tasks);
+          if (active) {
+            setBlobUrls(nextUrls);
+            setPathologyBlobs(nextPathBlobs);
+          }
         } else {
           // Fallback to legacy localStorage state
           setScan({
@@ -73,7 +97,25 @@ const FinalReport = () => {
     };
   }, [scanIdParam]);
 
-  const activeImageUrl = blobUrls[viewTab] || blobUrls.composite || blobUrls.annotated || blobUrls.heatmap;
+  const handleSelectFinding = (slug) => {
+    setSelectedSlug((prev) => {
+      const next = prev === slug ? null : slug;
+      if (next && viewTab === "composite") {
+        setViewTab("heatmap");
+      }
+      return next;
+    });
+  };
+
+  const selectedDet = (scan?.detections || []).find((d) => d.slug === selectedSlug);
+  const isolatedBlobs = selectedSlug ? pathologyBlobs[selectedSlug] || {} : null;
+  const activeImageUrl = selectedSlug
+    ? (viewTab === "annotated" ? isolatedBlobs?.annotated : isolatedBlobs?.heatmap) ||
+      isolatedBlobs?.heatmap ||
+      isolatedBlobs?.annotated ||
+      blobUrls[viewTab] ||
+      blobUrls.composite
+    : blobUrls[viewTab] || blobUrls.composite || blobUrls.annotated || blobUrls.heatmap;
 
   return (
     <div className="dashboard-container">
@@ -125,27 +167,90 @@ const FinalReport = () => {
                       ["composite", "Side-by-Side (Boxes + Heatmap)"],
                       ["annotated", "Bounding Boxes Only"],
                       ["heatmap", "Grad-CAM++ Heatmap Only"],
-                    ].map(([key, label]) => (
+                    ].map(([key, label]) => {
+                      const disabled = selectedSlug
+                        ? key === "composite" || !isolatedBlobs?.[key]
+                        : !blobUrls[key];
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setViewTab(key)}
+                          disabled={disabled}
+                          style={{
+                            padding: "7px 14px",
+                            borderRadius: "6px",
+                            border: "1px solid #105c70",
+                            background: viewTab === key ? "#105c70" : "#ffffff",
+                            color: viewTab === key ? "#ffffff" : "#105c70",
+                            cursor: disabled ? "not-allowed" : "pointer",
+                            opacity: disabled ? 0.45 : 1,
+                            fontWeight: 500,
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {scan.detections && scan.detections.some((d) => d.slug && pathologyBlobs[d.slug]?.heatmap) && (
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "12px", flexWrap: "wrap" }}>
+                      <span style={{ fontSize: "0.82rem", fontWeight: 600, color: "#475569" }}>
+                        Isolate Finding:
+                      </span>
                       <button
-                        key={key}
                         type="button"
-                        onClick={() => setViewTab(key)}
-                        disabled={!blobUrls[key]}
+                        onClick={() => {
+                          setSelectedSlug(null);
+                          setViewTab("composite");
+                        }}
                         style={{
-                          padding: "7px 14px",
-                          borderRadius: "6px",
-                          border: "1px solid #105c70",
-                          background: viewTab === key ? "#105c70" : "#ffffff",
-                          color: viewTab === key ? "#ffffff" : "#105c70",
-                          cursor: blobUrls[key] ? "pointer" : "not-allowed",
-                          opacity: blobUrls[key] ? 1 : 0.45,
-                          fontWeight: 500,
+                          padding: "4px 10px",
+                          borderRadius: "999px",
+                          border: "1px solid #0284c7",
+                          background: !selectedSlug ? "#0284c7" : "#f0f9ff",
+                          color: !selectedSlug ? "#ffffff" : "#0369a1",
+                          cursor: "pointer",
+                          fontSize: "0.8rem",
+                          fontWeight: 600,
                         }}
                       >
-                        {label}
+                        All Findings
                       </button>
-                    ))}
-                  </div>
+                      {scan.detections.map((det, idx) => {
+                        const isActive = selectedSlug === det.slug;
+                        const hasIso = Boolean(det.slug && pathologyBlobs[det.slug]?.heatmap);
+                        if (!hasIso) return null;
+                        return (
+                          <button
+                            key={det.slug || idx}
+                            type="button"
+                            onClick={() => handleSelectFinding(det.slug)}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: "999px",
+                              border: "1px solid #0f766e",
+                              background: isActive ? "#0f766e" : "#f0fdfa",
+                              color: isActive ? "#ffffff" : "#0f766e",
+                              cursor: "pointer",
+                              fontSize: "0.8rem",
+                              fontWeight: 600,
+                            }}
+                          >
+                            {det.disease} ({(det.confidence * 100).toFixed(1)}%)
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {selectedDet && (
+                    <p style={{ margin: "0 0 10px 0", fontSize: "0.85rem", color: "#0f766e" }}>
+                      Showing isolated Grad-CAM++ localization for <strong>{selectedDet.disease}</strong> ({selectedDet.location}).
+                    </p>
+                  )}
+
                   <img
                     src={activeImageUrl}
                     alt="AI Localization Output"
@@ -158,6 +263,9 @@ const FinalReport = () => {
                 <div style={{ marginBottom: "24px", overflowX: "auto" }}>
                   <h2 style={{ color: "#105c70", fontSize: "1.1rem", marginBottom: "10px" }}>
                     Detected Pathologies & Bounding Boxes
+                    <span style={{ fontSize: "0.82rem", fontWeight: 400, color: "#64748b", marginLeft: "10px" }}>
+                      (click a row to isolate its heatmap)
+                    </span>
                   </h2>
                   <table className="history-table" style={{ marginTop: 0 }}>
                     <thead>
@@ -170,9 +278,19 @@ const FinalReport = () => {
                       </tr>
                     </thead>
                     <tbody>
-                      {scan.detections.map((det, i) => (
-                        <tr key={i}>
-                          <td><strong>{det.disease}</strong>{det.borderline ? " *" : ""}</td>
+                      {scan.detections.map((det, i) => {
+                        const isActive = det.slug && selectedSlug === det.slug;
+                        const canIsolate = Boolean(det.slug && pathologyBlobs[det.slug]?.heatmap);
+                        return (
+                          <tr
+                            key={i}
+                            onClick={() => canIsolate && handleSelectFinding(det.slug)}
+                            style={{
+                              cursor: canIsolate ? "pointer" : "default",
+                              backgroundColor: isActive ? "#e0f2fe" : undefined,
+                            }}
+                          >
+                            <td><strong>{det.disease}</strong>{det.borderline ? " *" : ""}</td>
                           <td>{(det.confidence * 100).toFixed(1)}%</td>
                           <td style={{ fontSize: "0.85rem" }}>
                             {det.modelScores
@@ -180,13 +298,14 @@ const FinalReport = () => {
                               : "—"}
                           </td>
                           <td>{det.location || "—"}</td>
-                          <td style={{ fontSize: "0.85rem" }}>
-                            {det.bboxes && det.bboxes.length > 0
-                              ? det.bboxes.map((b) => `[${b.x1},${b.y1},${b.x2},${b.y2}] (${b.areaPct}%)`).join(" ; ")
-                              : "Diffuse"}
-                          </td>
-                        </tr>
-                      ))}
+                            <td style={{ fontSize: "0.85rem" }}>
+                              {det.bboxes && det.bboxes.length > 0
+                                ? det.bboxes.map((b) => `[${b.x1},${b.y1},${b.x2},${b.y2}] (${b.areaPct}%)`).join(" ; ")
+                                : "Diffuse"}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

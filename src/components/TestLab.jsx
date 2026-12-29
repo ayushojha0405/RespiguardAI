@@ -11,6 +11,7 @@ const TestLab = () => {
   const [modelMode, setModelMode] = useState("ensemble");
   const [modelStatus, setModelStatus] = useState(null);
   const [viewMode, setViewMode] = useState("composite");
+  const [selectedSlug, setSelectedSlug] = useState(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -37,6 +38,7 @@ const TestLab = () => {
         throw new Error(data.error || "Failed to run test. Make sure backend is running.");
       }
       setResult(data);
+      setSelectedSlug(null);
       setViewMode("composite");
     } catch (err) {
       setError(err.message);
@@ -59,14 +61,29 @@ const TestLab = () => {
     }
   };
 
-  const displayedImage =
-    result?.[
-      viewMode === "annotated"
-        ? "annotatedImage"
-        : viewMode === "heatmap"
-        ? "heatmapImage"
-        : "compositeImage"
-    ] || result?.imageData;
+  const handleSelectFinding = (slug) => {
+    setSelectedSlug((prev) => {
+      const next = prev === slug ? null : slug;
+      if (next && viewMode === "composite") {
+        setViewMode("heatmap");
+      }
+      return next;
+    });
+  };
+
+  const selectedDet = (result?.detections || []).find((d) => d.slug === selectedSlug);
+  const displayedImage = selectedDet
+    ? (viewMode === "annotated" ? selectedDet.annotatedImage : selectedDet.heatmapImage) ||
+      selectedDet.heatmapImage ||
+      selectedDet.annotatedImage ||
+      result?.compositeImage
+    : result?.[
+        viewMode === "annotated"
+          ? "annotatedImage"
+          : viewMode === "heatmap"
+          ? "heatmapImage"
+          : "compositeImage"
+      ] || result?.imageData;
 
   return (
     <div className="dashboard-container">
@@ -132,26 +149,81 @@ const TestLab = () => {
                       ["composite", "Side-by-Side"],
                       ["annotated", "Bounding Boxes"],
                       ["heatmap", "Heatmap"],
-                    ].map(([key, label]) => (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => setViewMode(key)}
-                        style={{
-                          padding: "5px 10px",
-                          borderRadius: "6px",
-                          border: "1px solid #105c70",
-                          background: viewMode === key ? "#105c70" : "#ffffff",
-                          color: viewMode === key ? "#ffffff" : "#105c70",
-                          cursor: "pointer",
-                          fontSize: "0.82rem",
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    ].map(([key, label]) => {
+                      const disabled = Boolean(selectedDet && key === "composite");
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setViewMode(key)}
+                          disabled={disabled}
+                          style={{
+                            padding: "5px 10px",
+                            borderRadius: "6px",
+                            border: "1px solid #105c70",
+                            background: viewMode === key ? "#105c70" : "#ffffff",
+                            color: viewMode === key ? "#ffffff" : "#105c70",
+                            cursor: disabled ? "not-allowed" : "pointer",
+                            opacity: disabled ? 0.45 : 1,
+                            fontSize: "0.82rem",
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+
+                {result.detections && result.detections.some((d) => d.heatmapImage) && (
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px", marginBottom: "10px", flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "0.78rem", fontWeight: 600, color: "#475569" }}>
+                      Isolate:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedSlug(null);
+                        setViewMode("composite");
+                      }}
+                      style={{
+                        padding: "3px 9px",
+                        borderRadius: "999px",
+                        border: "1px solid #0284c7",
+                        background: !selectedSlug ? "#0284c7" : "#f0f9ff",
+                        color: !selectedSlug ? "#ffffff" : "#0369a1",
+                        cursor: "pointer",
+                        fontSize: "0.76rem",
+                        fontWeight: 600,
+                      }}
+                    >
+                      All Findings
+                    </button>
+                    {result.detections.map((det, idx) => {
+                      if (!det.heatmapImage) return null;
+                      const isActive = selectedSlug === det.slug;
+                      return (
+                        <button
+                          key={det.slug || idx}
+                          type="button"
+                          onClick={() => handleSelectFinding(det.slug)}
+                          style={{
+                            padding: "3px 9px",
+                            borderRadius: "999px",
+                            border: "1px solid #0f766e",
+                            background: isActive ? "#0f766e" : "#f0fdfa",
+                            color: isActive ? "#ffffff" : "#0f766e",
+                            cursor: "pointer",
+                            fontSize: "0.76rem",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {det.disease}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginBottom: "12px" }}>
                   <span style={{ background: "#dcfce7", color: "#166534", padding: "4px 10px", borderRadius: "999px", fontSize: "0.8rem", fontWeight: 600 }}>
@@ -188,8 +260,21 @@ const TestLab = () => {
                     {result.detections
                       .slice()
                       .sort((a, b) => b.confidence - a.confidence)
-                      .map((det, index) => (
-                        <div key={index} className="detection-item">
+                      .map((det, index) => {
+                        const isActive = det.slug && selectedSlug === det.slug;
+                        const canIsolate = Boolean(det.slug && det.heatmapImage);
+                        return (
+                        <div
+                          key={index}
+                          className="detection-item"
+                          onClick={() => canIsolate && handleSelectFinding(det.slug)}
+                          style={{
+                            cursor: canIsolate ? "pointer" : "default",
+                            borderColor: isActive ? "#0f766e" : undefined,
+                            backgroundColor: isActive ? "#f0fdfa" : undefined,
+                            boxShadow: isActive ? "0 0 0 2px rgba(15, 118, 110, 0.25)" : undefined,
+                          }}
+                        >
                           <div className="detection-header">
                             <span className="disease-name">
                               {det.disease}
@@ -236,7 +321,8 @@ const TestLab = () => {
                             </ul>
                           )}
                         </div>
-                      ))}
+                        );
+                      })}
                   </div>
                 ) : (
                   <div className="no-findings">

@@ -272,6 +272,35 @@ def _extract_primary_from_text(report_text):
     return "Analysis Recorded", 0.0
 
 
+def _collect_pathology_sidecars(scan):
+    paths = []
+    for det in _parse_detections(scan):
+        for k in ("heatmapPath", "annotatedPath"):
+            if det.get(k):
+                paths.append(det[k])
+    return paths
+
+
+def _public_detections(detections, scan_id=None, inline_images=False):
+    """Strip server disk paths and attach authenticated URLs or inline data URLs."""
+    out = []
+    for det in detections:
+        clean = {k: v for k, v in det.items() if k not in ("heatmapPath", "annotatedPath")}
+        slug = clean.get("slug")
+        if inline_images:
+            if det.get("heatmapPath"):
+                clean["heatmapImage"] = _encode_image_data_url(det["heatmapPath"])
+            if det.get("annotatedPath"):
+                clean["annotatedImage"] = _encode_image_data_url(det["annotatedPath"])
+        elif scan_id and slug:
+            if det.get("heatmapPath"):
+                clean["heatmapUrl"] = f"/api/scans/{scan_id}/pathology/{slug}/heatmap"
+            if det.get("annotatedPath"):
+                clean["annotatedUrl"] = f"/api/scans/{scan_id}/pathology/{slug}/annotated"
+        out.append(clean)
+    return out
+
+
 def _serialize_scan(scan, include_full_report=False):
     patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
     doctor = db.session.get(User, scan.doctor_id) if scan.doctor_id else None
@@ -316,7 +345,7 @@ def _serialize_scan(scan, include_full_report=False):
 
     if include_full_report:
         payload["output"] = scan.ai_prediction or ""
-        payload["detections"] = detections
+        payload["detections"] = _public_detections(detections, scan_id=scan.id)
 
     return payload
 
@@ -606,12 +635,13 @@ def run_test(current_user):
         )
 
         # Clean up previous report artifacts for this scan if re-run
-        for old_path in [
+        old_paths = [
             scan.annotated_image_path,
             scan.heatmap_image_path,
             scan.composite_image_path,
             scan.pdf_report_path,
-        ]:
+        ] + _collect_pathology_sidecars(scan)
+        for old_path in old_paths:
             old_abs = _resolve_upload_path(old_path)
             if old_abs and os.path.exists(old_abs):
                 try:
@@ -619,10 +649,19 @@ def run_test(current_user):
                 except OSError:
                     pass
 
+        stored_detections = []
+        for det in result["detections"]:
+            d_copy = dict(det)
+            if d_copy.get("heatmapPath"):
+                d_copy["heatmapPath"] = _rel_path(d_copy["heatmapPath"])
+            if d_copy.get("annotatedPath"):
+                d_copy["annotatedPath"] = _rel_path(d_copy["annotatedPath"])
+            stored_detections.append(d_copy)
+
         scan.ai_prediction = result["text"]
         scan.primary_diagnosis = result["primaryDiagnosis"]
         scan.confidence_score = result["confidenceScore"]
-        scan.detections_json = json.dumps(result["detections"])
+        scan.detections_json = json.dumps(stored_detections)
         scan.model_mode = result["modelMode"]
         scan.device_used = result["device"]
         scan.inference_ms = result["inferenceMs"]
@@ -639,7 +678,7 @@ def run_test(current_user):
                 {
                     "scanId": scan.id,
                     "output": result["text"],
-                    "detections": result["detections"],
+                    "detections": _public_detections(stored_detections, scan_id=scan.id),
                     "primaryDiagnosis": result["primaryDiagnosis"],
                     "confidenceScore": result["confidenceScore"],
                     "modelMode": result["modelMode"],
@@ -700,6 +739,30 @@ def get_scan_artifact(current_user, scan_id, artifact_type):
     return send_file(abs_path, mimetype=mimetype)
 
 
+@app.route("/api/scans/<int:scan_id>/pathology/<slug>/<kind>", methods=["GET"])
+@token_required
+def get_pathology_artifact(current_user, scan_id, slug, kind):
+    if kind not in ("heatmap", "annotated"):
+        return jsonify({"error": "Invalid pathology artifact kind"}), 400
+    scan = db.session.get(ScanHistory, scan_id)
+    if not scan:
+        return jsonify({"error": "Scan not found"}), 404
+
+    safe_slug = secure_filename(slug)
+    field_key = "heatmapPath" if kind == "heatmap" else "annotatedPath"
+    match = next(
+        (d for d in _parse_detections(scan) if d.get("slug") == safe_slug),
+        None,
+    )
+    if not match or not match.get(field_key):
+        return jsonify({"error": f"{kind} artifact not found for {safe_slug}"}), 404
+
+    abs_path = _resolve_upload_path(match[field_key])
+    if not abs_path or not os.path.exists(abs_path):
+        return jsonify({"error": f"{kind} file missing on disk"}), 404
+    return send_file(abs_path, mimetype="image/png")
+
+
 @app.route("/api/scans/<int:scan_id>", methods=["DELETE"])
 @token_required
 def delete_scan(current_user, scan_id):
@@ -713,10 +776,10 @@ def delete_scan(current_user, scan_id):
             scan.heatmap_image_path,
             scan.composite_image_path,
             scan.pdf_report_path,
-        ]
+        ] + _collect_pathology_sidecars(scan)
         # Delete the txt sidecar if report_uid exists
         if scan.report_uid:
-            paths_to_check.append(f"temp_images/{scan.report_uid}_report.txt")
+            paths_to_check.append(os.path.join(UPLOAD_DIR, f"{scan.report_uid}_report.txt"))
 
         # Only delete the source image if no other ScanHistory row references it
         other_refs = ScanHistory.query.filter(
@@ -746,7 +809,7 @@ def delete_scan(current_user, scan_id):
 @token_required
 def get_pdf(current_user, report_id):
     safe_id = secure_filename(report_id)
-    pdf_path = _resolve_upload_path(f"temp_images/{safe_id}_report.pdf")
+    pdf_path = _resolve_upload_path(os.path.join(UPLOAD_DIR, f"{safe_id}_report.pdf"))
     if pdf_path and os.path.exists(pdf_path):
         return send_file(pdf_path, mimetype="application/pdf")
     return jsonify({"error": "PDF not found"}), 404
@@ -798,7 +861,7 @@ def run_random_test(current_user):
                     "annotatedImage": _encode_image_data_url(result["annotatedPath"]),
                     "heatmapImage": _encode_image_data_url(result["heatmapPath"]),
                     "compositeImage": _encode_image_data_url(result["compositePath"]),
-                    "detections": result["detections"],
+                    "detections": _public_detections(result["detections"], inline_images=True),
                     "primaryDiagnosis": result["primaryDiagnosis"],
                     "confidenceScore": result["confidenceScore"],
                     "modelMode": result["modelMode"],

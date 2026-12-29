@@ -1,5 +1,6 @@
 import datetime
 import os
+import re
 import threading
 import time
 import warnings
@@ -515,6 +516,43 @@ def _extract_bounding_boxes(work_cam, orig_hw=None, max_boxes=2, min_area_ratio=
     return top_boxes
 
 
+def _slugify_disease(name):
+    return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_") or "finding"
+
+
+def _apply_heatmap_overlay(base_disp_bgr, cam, disp_w, disp_h):
+    overlay = base_disp_bgr.copy()
+    if cam is not None and float(cam.max()) > 0.01:
+        hm_disp = cv2.resize(cam, (disp_w, disp_h), interpolation=cv2.INTER_CUBIC)
+        hm_u8 = np.clip(hm_disp * 255.0, 0, 255).astype(np.uint8)
+        hm_color = cv2.applyColorMap(hm_u8, cv2.COLORMAP_TURBO)
+        alpha = np.clip((hm_disp - 0.12) / 0.88, 0.0, 1.0) * 0.52
+        alpha_3 = alpha[..., None]
+        overlay = (
+            overlay.astype(np.float32) * (1.0 - alpha_3)
+            + hm_color.astype(np.float32) * alpha_3
+        ).astype(np.uint8)
+    else:
+        _draw_label_pill(overlay, "No high-activation abnormality regions", 16, 40, (70, 130, 50), 0.55, 1)
+    return overlay
+
+
+def _draw_detection_boxes(canvas, det, color, scale):
+    disease = det["disease"]
+    conf_pct = f"{det['confidence'] * 100:.1f}%"
+    drawn = 0
+    for b_idx, box in enumerate(det.get("bboxes", [])):
+        x1 = int(round(box["x1"] * scale))
+        y1 = int(round(box["y1"] * scale))
+        x2 = int(round(box["x2"] * scale))
+        y2 = int(round(box["y2"] * scale))
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2)
+        lbl = f"{disease} {conf_pct}" if b_idx == 0 else f"{disease} #{b_idx + 1}"
+        _draw_label_pill(canvas, lbl, x1, max(24, y1 - 2), color, 0.50, 1)
+        drawn += 1
+    return drawn
+
+
 def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5, max_findings=6):
     """Run single-model or dual-resolution ensemble inference + Grad-CAM++ localization."""
     t0 = time.perf_counter()
@@ -582,6 +620,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
         # Build Grad-CAM++ heatmaps & contour bounding boxes at capped working resolution (fast!)
         work_hw, work_scale = _compute_work_hw(orig_hw, max_side=768)
         combined_cam = np.zeros(work_hw, dtype=np.float32)
+        per_pathology_cams = {}
         detections = []
         for det in selected:
             cam_parts = []
@@ -600,6 +639,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
                 if cmax > 1e-6:
                     fused_cam /= cmax
                 boxes = _extract_bounding_boxes(fused_cam, orig_hw=orig_hw, max_boxes=2)
+                per_pathology_cams[det["disease"]] = fused_cam
                 # Weight into global heatmap by confidence so dominant pathologies lead visually
                 combined_cam = np.maximum(combined_cam, fused_cam * min(1.0, det["confidence"] + 0.15))
             else:
@@ -608,6 +648,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
             detections.append(
                 {
                     "disease": det["disease"],
+                    "slug": _slugify_disease(det["disease"]),
                     "confidence": round(float(det["confidence"]), 4),
                     "borderline": is_borderline,
                     "location": get_anatomical_location(det["disease"]),
@@ -626,6 +667,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
     return {
         "detections": detections,
         "combinedHeatmap": combined_cam,
+        "perPathologyHeatmaps": per_pathology_cams,
         "modelMode": active_mode,
         "modelLabel": model_label,
         "device": DEVICE_NAME,
@@ -665,59 +707,53 @@ def render_visualizations(
     model_label="",
     device_name="",
     inference_ms=0.0,
+    per_pathology_cams=None,
+    out_dir=None,
+    report_uid=None,
 ):
-    """Render annotated bounding-box view, Grad-CAM++ heatmap overlay, and side-by-side composite."""
+    """Render combined and per-pathology annotated bounding-box & Grad-CAM++ heatmap views."""
     base = cv2.imread(image_path)
     if base is None:
         raise ValueError(f"Could not load image with OpenCV: {image_path}")
 
     h, w = base.shape[:2]
-    # Ensure grayscale-clean BGR base
     gray = cv2.cvtColor(base, cv2.COLOR_BGR2GRAY)
     base_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
-    # Scale smoothly to display resolution first so box strokes & labels stay crisp and compact
     disp_h = min(h, 760)
     scale = disp_h / float(h)
     disp_w = int(round(w * scale))
 
-    annotated = cv2.resize(base_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
-    heatmap_overlay = annotated.copy()
+    base_disp = cv2.resize(base_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+    annotated = base_disp.copy()
+    heatmap_overlay = _apply_heatmap_overlay(base_disp, combined_heatmap, disp_w, disp_h)
 
-    # 1. Grad-CAM++ Heatmap Overlay (TURBO colormap masked cleanly over active zones)
-    if combined_heatmap is not None and float(combined_heatmap.max()) > 0.01:
-        hm_disp = cv2.resize(combined_heatmap, (disp_w, disp_h), interpolation=cv2.INTER_CUBIC)
-        hm_u8 = np.clip(hm_disp * 255.0, 0, 255).astype(np.uint8)
-        hm_color = cv2.applyColorMap(hm_u8, cv2.COLORMAP_TURBO)
-        alpha = np.clip((hm_disp - 0.12) / 0.88, 0.0, 1.0) * 0.52
-        alpha_3 = alpha[..., None]
-        heatmap_overlay = (
-            heatmap_overlay.astype(np.float32) * (1.0 - alpha_3)
-            + hm_color.astype(np.float32) * alpha_3
-        ).astype(np.uint8)
-    else:
-        _draw_label_pill(heatmap_overlay, "No high-activation abnormality regions", 16, 40, (70, 130, 50), 0.55, 1)
-
-    # 2. Bounding Boxes + Confidence Labels
     box_count = 0
+    per_pathology_paths = {}
     if not detections:
         _draw_label_pill(annotated, "No significant findings (>=50% threshold)", 16, 40, (70, 130, 50), 0.55, 1)
     else:
         for i, det in enumerate(detections):
             color = BOX_PALETTE_BGR[i % len(BOX_PALETTE_BGR)]
-            disease = det["disease"]
-            conf_pct = f"{det['confidence'] * 100:.1f}%"
-            for b_idx, box in enumerate(det.get("bboxes", [])):
-                x1 = int(round(box["x1"] * scale))
-                y1 = int(round(box["y1"] * scale))
-                x2 = int(round(box["x2"] * scale))
-                y2 = int(round(box["y2"] * scale))
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                lbl = f"{disease} {conf_pct}" if b_idx == 0 else f"{disease} #{b_idx + 1}"
-                _draw_label_pill(annotated, lbl, x1, max(24, y1 - 2), color, 0.50, 1)
-                box_count += 1
+            box_count += _draw_detection_boxes(annotated, det, color, scale)
 
-    # Save individual views (PNG)
+            if out_dir and report_uid:
+                slug = det.get("slug") or _slugify_disease(det["disease"])
+                p_cam = (per_pathology_cams or {}).get(det["disease"])
+                p_hm_path = os.path.join(out_dir, f"{report_uid}_hm_{slug}.png")
+                p_ann_path = os.path.join(out_dir, f"{report_uid}_ann_{slug}.png")
+
+                p_hm = _apply_heatmap_overlay(base_disp, p_cam, disp_w, disp_h)
+                cv2.imwrite(p_hm_path, p_hm)
+
+                p_ann = base_disp.copy()
+                if det.get("bboxes"):
+                    _draw_detection_boxes(p_ann, det, color, scale)
+                else:
+                    _draw_label_pill(p_ann, f"{det['disease']}: diffuse attention", 16, 40, color, 0.52, 1)
+                cv2.imwrite(p_ann_path, p_ann)
+                per_pathology_paths[slug] = {"heatmapPath": p_hm_path, "annotatedPath": p_ann_path}
+
     cv2.imwrite(annotated_path, annotated)
     cv2.imwrite(heatmap_path, heatmap_overlay)
 
@@ -786,7 +822,7 @@ def render_visualizations(
     )
 
     cv2.imwrite(composite_path, composite)
-    return box_count
+    return box_count, per_pathology_paths
 
 
 def get_disease_recommendations(disease):
@@ -1253,7 +1289,7 @@ def run_model(
     txt_path = os.path.join(out_dir, f"{uid}_report.txt")
     pdf_path = os.path.join(out_dir, f"{uid}_report.pdf")
 
-    box_count = render_visualizations(
+    box_count, per_pathology_paths = render_visualizations(
         image_path,
         detections,
         combined_hm,
@@ -1263,7 +1299,17 @@ def run_model(
         model_label=pred["modelLabel"],
         device_name=pred["device"],
         inference_ms=pred["inferenceMs"],
+        per_pathology_cams=pred.get("perPathologyHeatmaps"),
+        out_dir=out_dir,
+        report_uid=uid,
     )
+
+    for det in detections:
+        slug = det.get("slug") or _slugify_disease(det["disease"])
+        det["slug"] = slug
+        if slug in per_pathology_paths:
+            det["heatmapPath"] = per_pathology_paths[slug]["heatmapPath"]
+            det["annotatedPath"] = per_pathology_paths[slug]["annotatedPath"]
 
     report = generate_medical_report(
         image_path,

@@ -37,7 +37,9 @@ def _fake_run_model(image_path, patient_id="Unknown", report_uid=None, model_mod
     comp = os.path.join(output_dir, f"{report_uid}_composite.png")
     pdf = os.path.join(output_dir, f"{report_uid}_report.pdf")
     txt = os.path.join(output_dir, f"{report_uid}_report.txt")
-    for p in (ann, hm, comp):
+    p_hm = os.path.join(output_dir, f"{report_uid}_hm_cardiomegaly.png")
+    p_ann = os.path.join(output_dir, f"{report_uid}_ann_cardiomegaly.png")
+    for p in (ann, hm, comp, p_hm, p_ann):
         with open(p, "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\n")
     with open(pdf, "wb") as f:
@@ -55,11 +57,14 @@ def _fake_run_model(image_path, patient_id="Unknown", report_uid=None, model_mod
         "detections": [
             {
                 "disease": "Cardiomegaly",
+                "slug": "cardiomegaly",
                 "confidence": 0.78,
                 "location": "Cardiac silhouette",
                 "modelScores": {"resnet50": 0.80, "densenet121": 0.74},
                 "bboxes": [{"x1": 100, "y1": 120, "x2": 320, "y2": 340, "areaPct": 12.5}],
                 "recommendations": ["Cardiac workup"],
+                "heatmapPath": p_hm,
+                "annotatedPath": p_ann,
             }
         ],
         "primaryDiagnosis": "Cardiomegaly",
@@ -217,6 +222,19 @@ class RespiGuardApiTests(unittest.TestCase):
             self.assertEqual(r_hm.status_code, 200)
         self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/bogus", headers=self.headers).status_code, 400)
 
+        # Per-pathology Grad-CAM++ endpoints & no leaked server disk paths
+        det0 = rj["detections"][0]
+        self.assertNotIn("heatmapPath", det0)
+        self.assertEqual(det0["heatmapUrl"], f"/api/scans/{scan_id}/pathology/cardiomegaly/heatmap")
+        with self.client.get(det0["heatmapUrl"], headers=self.headers) as r_phm:
+            self.assertEqual(r_phm.status_code, 200)
+        with self.client.get(det0["annotatedUrl"], headers=self.headers) as r_pann:
+            self.assertEqual(r_pann.status_code, 200)
+        self.assertEqual(
+            self.client.get(f"/api/scans/{scan_id}/pathology/cardiomegaly/bogus", headers=self.headers).status_code,
+            400,
+        )
+
         # History search & model filter
         h_match = self.client.get("/api/history?q=cardiomegaly&modelMode=ensemble", headers=self.headers).get_json()
         self.assertTrue(any(s["id"] == scan_id for s in h_match))
@@ -234,10 +252,15 @@ class RespiGuardApiTests(unittest.TestCase):
         fbs = self.client.get("/api/feedback", headers=self.headers).get_json()
         self.assertEqual(len(fbs), 1)
 
-        # Delete cleans DB + artifact
+        # Delete cleans DB + artifacts (including per-pathology sidecars)
         dres = self.client.delete(f"/api/scans/{scan_id}", headers=self.headers)
         self.assertEqual(dres.status_code, 200)
         self.assertEqual(self.client.get(f"/api/scans/{scan_id}", headers=self.headers).status_code, 404)
+        leftover_sidecars = [
+            f for f in os.listdir(backend.UPLOAD_DIR)
+            if f.startswith(f"scan_{scan_id}_")
+        ]
+        self.assertEqual(leftover_sidecars, [])
 
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))

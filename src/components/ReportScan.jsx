@@ -23,7 +23,7 @@ const ReportScan = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!scanFile) {
-      setStatus({ type: "error", message: "Please select a chest X-ray image (.jpg, .jpeg, or .png)." });
+      setStatus({ type: "error", message: "Please select a chest X-ray image (.jpg, .jpeg, .png, or .dcm)." });
       return;
     }
 
@@ -46,9 +46,16 @@ const ReportScan = () => {
       const data = await response.json();
 
       if (response.ok) {
+        const dcmNote = data.dicomMetadata
+          ? ` | DICOM ${data.dicomMetadata.modality}${data.dicomMetadata.viewPosition ? ` (${data.dicomMetadata.viewPosition})` : ""}${data.dicomMetadata.invertedFromMonochrome1 ? " [MONOCHROME1 inverted]" : ""}`
+          : "";
+        const warnNote =
+          data.qualityWarnings && data.qualityWarnings.length > 0
+            ? ` | Note: ${data.qualityWarnings.join(" ")}`
+            : "";
         setStatus({
           type: "success",
-          message: `Scan queued for Patient ID ${patientId} (Scan #${data.scanId}).`,
+          message: `Scan queued for Patient ID ${patientId} (Scan #${data.scanId}).${dcmNote}${warnNote}`,
         });
         setPatientId("");
         setPatientName("");
@@ -155,11 +162,11 @@ const ReportScan = () => {
             </div>
 
             <div className="form-section">
-              <h3>Upload Chest X-Ray Image (JPG, JPEG, PNG)</h3>
+              <h3>Upload Chest X-Ray Image (JPG, JPEG, PNG, DICOM .dcm)</h3>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                accept=".jpg,.jpeg,.png,.dcm,.dicom,image/jpeg,image/png,application/dicom"
                 onChange={(e) => setScanFile(e.target.files[0] || null)}
                 required
               />

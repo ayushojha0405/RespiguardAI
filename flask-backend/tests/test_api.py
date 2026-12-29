@@ -78,7 +78,23 @@ def _fake_run_model(image_path, patient_id="Unknown", report_uid=None, model_mod
     }
 
 
+def _fake_convert_dicom(dicom_path, out_png_path):
+    with open(out_png_path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+    return {
+        "modality": "CR",
+        "viewPosition": "PA",
+        "photometric": "MONOCHROME1",
+        "invertedFromMonochrome1": True,
+        "windowed": True,
+        "width": 512,
+        "height": 512,
+        "studyDate": "20261229",
+    }
+
+
 fake_test_mod.run_model.side_effect = _fake_run_model
+fake_test_mod.convert_dicom_to_png.side_effect = _fake_convert_dicom
 fake_test_mod.validate_xray_image.return_value = {
     "valid": True,
     "reason": None,
@@ -261,6 +277,27 @@ class RespiGuardApiTests(unittest.TestCase):
             if f.startswith(f"scan_{scan_id}_")
         ]
         self.assertEqual(leftover_sidecars, [])
+
+    def test_dicom_upload_converts_to_png(self):
+        res = self.client.post(
+            "/api/submit-scan",
+            headers=self.headers,
+            data={
+                "patientId": "8008",
+                "patientName": "DICOM Patient",
+                "age": "49",
+                "gender": "Male",
+                "scanFile": (io.BytesIO(b"DICM"), "study.dcm"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["scan"]["scanFile"].endswith(".png"))
+        self.assertEqual(body["dicomMetadata"]["photometric"], "MONOCHROME1")
+        self.assertTrue(body["dicomMetadata"]["invertedFromMonochrome1"])
+        # Clean up test row
+        self.client.delete(f"/api/scans/{body['scanId']}", headers=self.headers)
 
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))

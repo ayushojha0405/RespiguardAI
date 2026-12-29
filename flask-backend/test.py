@@ -195,6 +195,80 @@ def _resolve_active_models(model_mode):
     raise RuntimeError("No chest X-ray models are loaded.")
 
 
+def _first_dicom_number(val):
+    if val is None:
+        return None
+    if hasattr(val, "__iter__") and not isinstance(val, (str, bytes)):
+        vals = list(val)
+        return float(vals[0]) if vals else None
+    return float(val)
+
+
+def convert_dicom_to_png(dicom_path, out_png_path):
+    """Convert a DICOM (.dcm) chest radiograph to an 8-bit MONOCHROME2 PNG.
+
+    Applies RescaleSlope/RescaleIntercept, WindowCenter/WindowWidth (or p1-p99 fallback),
+    and inverts MONOCHROME1 so air/lungs stay dark as expected by torchxrayvision.
+    Returns de-identified metadata only.
+    """
+    try:
+        import pydicom
+    except ImportError as exc:
+        raise RuntimeError("DICOM support requires pydicom. Install it with: pip install pydicom") from exc
+
+    ds = pydicom.dcmread(dicom_path)
+    arr = ds.pixel_array.astype(np.float32)
+
+    # Multi-frame guard: take the first frame
+    if arr.ndim == 3 and arr.shape[2] not in (3, 4):
+        arr = arr[0]
+    elif arr.ndim == 3:
+        arr = arr[:, :, :3].mean(axis=2)
+
+    slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+    intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+    arr = arr * slope + intercept
+
+    wc = _first_dicom_number(getattr(ds, "WindowCenter", None))
+    ww = _first_dicom_number(getattr(ds, "WindowWidth", None))
+    windowed = False
+    if wc is not None and ww is not None and ww > 0:
+        low = wc - ww / 2.0
+        high = wc + ww / 2.0
+        arr = np.clip(arr, low, high)
+        arr = (arr - low) / (high - low) * 255.0
+        windowed = True
+    else:
+        p1, p99 = np.percentile(arr, [1, 99])
+        if p99 - p1 > 1e-6:
+            arr = np.clip(arr, p1, p99)
+            arr = (arr - p1) / (p99 - p1) * 255.0
+        else:
+            arr = np.zeros_like(arr)
+
+    gray_u8 = np.clip(arr, 0, 255).astype(np.uint8)
+    photometric = str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).strip().upper()
+    inverted = False
+    if photometric == "MONOCHROME1":
+        gray_u8 = 255 - gray_u8
+        inverted = True
+
+    if not cv2.imwrite(out_png_path, gray_u8):
+        raise ValueError("Failed to encode converted DICOM radiograph to PNG.")
+
+    h, w = gray_u8.shape[:2]
+    return {
+        "modality": str(getattr(ds, "Modality", "Unknown")).strip(),
+        "viewPosition": str(getattr(ds, "ViewPosition", "")).strip() or None,
+        "photometric": photometric,
+        "invertedFromMonochrome1": inverted,
+        "windowed": windowed,
+        "width": int(w),
+        "height": int(h),
+        "studyDate": str(getattr(ds, "StudyDate", "")).strip() or None,
+    }
+
+
 def validate_xray_image(
     image_path,
     min_dim=128,

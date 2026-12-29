@@ -14,3 +14,4 @@ opencv-python>=4.9.0
 matplotlib>=3.8.0
 scipy>=1.11.0
 reportlab>=4.0.0
+pydicom>=2.4.0

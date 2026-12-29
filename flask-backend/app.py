@@ -14,14 +14,15 @@ from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 import jwt
 
-from test import get_model_status, run_model, validate_xray_image
+from test import convert_dicom_to_png, get_model_status, run_model, validate_xray_image
 
 # --- Paths & App Config ---
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "temp_images")
 VINDR_TEST_DIR = os.path.join(BASE_DIR, "vindr_images", "images", "test")
 DOCTOR_DATA_PATH = os.path.join(os.path.dirname(BASE_DIR), "src", "DoctorData.json")
-ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".dcm", ".dicom"}
+DICOM_EXTENSIONS = {".dcm", ".dicom"}
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
@@ -525,15 +526,38 @@ def submit_scan(current_user):
         ext = os.path.splitext(file.filename)[1].lower()
         if ext not in ALLOWED_EXTENSIONS:
             return (
-                jsonify({"error": "Unsupported file type. Upload .jpg, .jpeg, or .png."}),
+                jsonify({"error": "Unsupported file type. Upload .jpg, .jpeg, .png, or .dcm."}),
                 400,
             )
 
         safe_name = secure_filename(file.filename)
-        unique_name = f"upload_{uuid.uuid4().hex[:12]}_{safe_name}"
         os.makedirs(UPLOAD_DIR, exist_ok=True)
-        abs_image_path = os.path.join(UPLOAD_DIR, unique_name)
-        file.save(abs_image_path)
+        dicom_meta = None
+        if ext in DICOM_EXTENSIONS:
+            stem = os.path.splitext(safe_name)[0] or "dicom"
+            raw_dcm_path = os.path.join(UPLOAD_DIR, f"tmp_{uuid.uuid4().hex[:12]}_{safe_name}")
+            abs_image_path = os.path.join(UPLOAD_DIR, f"upload_{uuid.uuid4().hex[:12]}_{stem}.png")
+            file.save(raw_dcm_path)
+            try:
+                dicom_meta = convert_dicom_to_png(raw_dcm_path, abs_image_path)
+            except Exception as dcm_err:
+                for p in (raw_dcm_path, abs_image_path):
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+                return jsonify({"error": f"Invalid DICOM file: {dcm_err}"}), 400
+            finally:
+                if os.path.exists(raw_dcm_path):
+                    try:
+                        os.remove(raw_dcm_path)
+                    except OSError:
+                        pass
+        else:
+            unique_name = f"upload_{uuid.uuid4().hex[:12]}_{safe_name}"
+            abs_image_path = os.path.join(UPLOAD_DIR, unique_name)
+            file.save(abs_image_path)
 
         quality = validate_xray_image(abs_image_path)
         if not quality.get("valid", False):
@@ -586,6 +610,7 @@ def submit_scan(current_user):
                     "scanId": new_scan.id,
                     "scan": _serialize_scan(new_scan),
                     "qualityWarnings": quality.get("warnings", []),
+                    "dicomMetadata": dicom_meta,
                 }
             ),
             200,

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 import base64
 import json
@@ -49,7 +49,7 @@ _load_dotenv_file(os.path.join(BASE_DIR, ".env"))
 app = Flask(__name__)
 CORS(app)
 app.config["SECRET_KEY"] = os.environ.get(
-    "RESPIGUARD_SECRET_KEY", "dev-respiguard-change-me-in-production"
+    "RESPIGUARD_SECRET_KEY", "dev-respiguard-local-secret-change-me-in-production"
 )
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL", "sqlite:///" + os.path.join(BASE_DIR, "respiguard.db")
@@ -105,7 +105,7 @@ class ScanHistory(db.Model):
     heatmap_image_path = db.Column(db.String(300), nullable=True)
     composite_image_path = db.Column(db.String(300), nullable=True)
     pdf_report_path = db.Column(db.String(300), nullable=True)
-    timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+    timestamp = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class Feedback(db.Model):
@@ -113,7 +113,7 @@ class Feedback(db.Model):
     doctor_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
     rating = db.Column(db.Integer, nullable=False)
     comments = db.Column(db.Text, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 def ensure_schema():
@@ -321,6 +321,66 @@ def _serialize_scan(scan, include_full_report=False):
     return payload
 
 
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _cleanup_old_test_artifacts(upload_dir=None, max_age_hours=24, max_sets=20):
+    """Remove stale TEST_* artifacts from Test Lab while leaving patient scan_* files intact."""
+    target_dir = upload_dir or UPLOAD_DIR
+    if not os.path.isdir(target_dir):
+        return 0
+    now_ts = _utcnow().timestamp()
+    cutoff = now_ts - max_age_hours * 3600
+    groups = {}
+    for name in os.listdir(target_dir):
+        if not name.startswith("TEST_"):
+            continue
+        full = os.path.join(target_dir, name)
+        if not os.path.isfile(full):
+            continue
+        parts = name.split("_", 2)
+        group_key = "_".join(parts[:2]) if len(parts) >= 2 else name
+        mtime = os.path.getmtime(full)
+        groups.setdefault(group_key, []).append((full, mtime))
+
+    # Keep the newest `max_sets` groups regardless of age; delete older expired groups or overflow
+    ordered = sorted(
+        groups.items(),
+        key=lambda item: max(m for _, m in item[1]),
+        reverse=True,
+    )
+    removed = 0
+    for idx, (_key, files) in enumerate(ordered):
+        newest_mtime = max(m for _, m in files)
+        if idx >= max_sets or newest_mtime < cutoff:
+            for path, _ in files:
+                try:
+                    os.remove(path)
+                    removed += 1
+                except OSError:
+                    pass
+    return removed
+
+
+def _serialize_profile(user):
+    scans_handled = ScanHistory.query.filter_by(doctor_id=user.id).count()
+    return {
+        "username": user.username,
+        "role": user.role,
+        "fullname": user.full_name or f"Dr. {user.username}",
+        "email": user.email or "",
+        "phone": user.phone or "",
+        "qualification": user.qualification or "",
+        "specialization": user.specialization or "",
+        "experience": user.experience or "",
+        "availability": user.availability or "",
+        "hospital": user.hospital or "",
+        "address": user.address or "",
+        "scansHandled": scans_handled,
+    }
+
+
 def _age_bucket(age):
     if age is None:
         return "Unknown"
@@ -378,7 +438,7 @@ def login():
             token = jwt.encode(
                 {
                     "username": user.username,
-                    "exp": datetime.utcnow() + timedelta(hours=24),
+                    "exp": _utcnow() + timedelta(hours=24),
                 },
                 app.config["SECRET_KEY"],
                 algorithm="HS256",
@@ -407,7 +467,7 @@ def submit_scan(current_user):
         patient_name = (request.form.get("patientName") or "").strip()
         raw_age = (request.form.get("age") or "").strip()
         gender = (request.form.get("gender") or "").strip()
-        exam_date = (request.form.get("examDate") or "").strip() or datetime.utcnow().strftime("%Y-%m-%d")
+        exam_date = (request.form.get("examDate") or "").strip() or _utcnow().strftime("%Y-%m-%d")
 
         if not raw_patient_id or not patient_name:
             return jsonify({"error": "Patient ID and Name are required."}), 400
@@ -514,7 +574,7 @@ def run_test(current_user):
             "patientName": patient.full_name if patient else "Unknown",
             "age": str(patient.age) if patient and patient.age is not None else "N/A",
             "gender": patient.gender if patient and patient.gender else "Not recorded",
-            "examDate": scan.exam_date or datetime.utcnow().strftime("%Y-%m-%d"),
+            "examDate": scan.exam_date or _utcnow().strftime("%Y-%m-%d"),
             "doctorName": current_user.username,
         }
 
@@ -554,7 +614,7 @@ def run_test(current_user):
         scan.heatmap_image_path = _rel_path(result["heatmapPath"])
         scan.composite_image_path = _rel_path(result["compositePath"])
         scan.pdf_report_path = _rel_path(result["pdfPath"])
-        scan.timestamp = datetime.utcnow()
+        scan.timestamp = _utcnow()
         db.session.commit()
 
         return (
@@ -694,6 +754,7 @@ def run_random_test(current_user):
         selected_image = random.choice(images)
         image_path = os.path.join(VINDR_TEST_DIR, selected_image)
         report_uid = f"TEST_{uuid.uuid4().hex[:8]}"
+        _cleanup_old_test_artifacts(UPLOAD_DIR)
 
         result = run_model(
             image_path,
@@ -705,7 +766,7 @@ def run_random_test(current_user):
                 "patientName": "VinDr-CXR Benchmark Sample",
                 "age": "N/A",
                 "gender": "N/A",
-                "examDate": datetime.utcnow().strftime("%Y-%m-%d"),
+                "examDate": _utcnow().strftime("%Y-%m-%d"),
                 "doctorName": current_user.username,
             },
             output_dir=UPLOAD_DIR,
@@ -771,26 +832,7 @@ def get_history(current_user):
 @app.route("/api/profile", methods=["GET"])
 @token_required
 def get_profile(current_user):
-    scans_handled = ScanHistory.query.filter_by(doctor_id=current_user.id).count()
-    return (
-        jsonify(
-            {
-                "username": current_user.username,
-                "role": current_user.role,
-                "fullname": current_user.full_name or f"Dr. {current_user.username}",
-                "email": current_user.email or "",
-                "phone": current_user.phone or "",
-                "qualification": current_user.qualification or "",
-                "specialization": current_user.specialization or "",
-                "experience": current_user.experience or "",
-                "availability": current_user.availability or "",
-                "hospital": current_user.hospital or "",
-                "address": current_user.address or "",
-                "scansHandled": scans_handled,
-            }
-        ),
-        200,
-    )
+    return jsonify(_serialize_profile(current_user)), 200
 
 
 @app.route("/api/profile", methods=["PUT"])
@@ -814,7 +856,7 @@ def update_profile(current_user):
                 val = str(data[json_key] or "").strip()
                 setattr(current_user, col_name, val[:200] if val else None)
         db.session.commit()
-        return get_profile.__wrapped__(current_user)
+        return jsonify(_serialize_profile(current_user)), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500

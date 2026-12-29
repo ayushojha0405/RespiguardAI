@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -11,7 +12,7 @@ from werkzeug.security import generate_password_hash
 # Isolate DB & skip slow CUDA warmup BEFORE importing app
 TMP_DIR = tempfile.mkdtemp(prefix="respiguard_test_")
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db")
-os.environ["RESPIGUARD_SECRET_KEY"] = "unit-test-secret"
+os.environ["RESPIGUARD_SECRET_KEY"] = "unit-test-secret-key-at-least-32-bytes-long"
 os.environ["RESPIGUARD_SKIP_WARMUP"] = "true"
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -177,9 +178,11 @@ class RespiGuardApiTests(unittest.TestCase):
         self.assertEqual(rj["boxCount"], 1)
         self.assertTrue(rj["annotatedImage"].startswith("data:image/png;base64,"))
 
-        # Artifacts
-        self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/pdf", headers=self.headers).status_code, 200)
-        self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/heatmap", headers=self.headers).status_code, 200)
+        # Artifacts (use context managers to close file handles cleanly)
+        with self.client.get(f"/api/scans/{scan_id}/artifact/pdf", headers=self.headers) as r_pdf:
+            self.assertEqual(r_pdf.status_code, 200)
+        with self.client.get(f"/api/scans/{scan_id}/artifact/heatmap", headers=self.headers) as r_hm:
+            self.assertEqual(r_hm.status_code, 200)
         self.assertEqual(self.client.get(f"/api/scans/{scan_id}/artifact/bogus", headers=self.headers).status_code, 400)
 
         # History search & model filter
@@ -207,6 +210,24 @@ class RespiGuardApiTests(unittest.TestCase):
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))
         self.assertIsNone(backend._resolve_upload_path("C:/Windows/System32/cmd.exe"))
+
+    def test_cleanup_old_test_artifacts(self):
+        cleanup_dir = tempfile.mkdtemp(dir=TMP_DIR)
+        old_file = os.path.join(cleanup_dir, "TEST_aaaa1111_report.pdf")
+        new_file = os.path.join(cleanup_dir, "TEST_bbbb2222_report.pdf")
+        scan_file = os.path.join(cleanup_dir, "scan_1_cccc3333_report.pdf")
+        for path in (old_file, new_file, scan_file):
+            with open(path, "wb") as f:
+                f.write(b"x")
+        stale_ts = time.time() - 48 * 3600
+        os.utime(old_file, (stale_ts, stale_ts))
+        os.utime(scan_file, (stale_ts, stale_ts))
+
+        removed = backend._cleanup_old_test_artifacts(cleanup_dir, max_age_hours=24, max_sets=20)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(old_file))
+        self.assertTrue(os.path.exists(new_file))
+        self.assertTrue(os.path.exists(scan_file))
 
 
 if __name__ == "__main__":

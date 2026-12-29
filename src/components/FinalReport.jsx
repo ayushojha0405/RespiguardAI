@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { apiFetch, fetchBlobUrl } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
+import XRayViewer from "./XRayViewer";
 
 const FinalReport = () => {
   const [searchParams] = useSearchParams();
@@ -299,11 +300,7 @@ const FinalReport = () => {
                     </p>
                   )}
 
-                  <img
-                    src={activeImageUrl}
-                    alt="AI Localization Output"
-                    style={{ width: "100%", height: "auto", borderRadius: "8px", display: "block" }}
-                  />
+                  <XRayViewer src={activeImageUrl} alt="AI Localization Output" />
                 </div>
               )}
 

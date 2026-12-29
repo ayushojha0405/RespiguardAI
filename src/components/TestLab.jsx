@@ -3,6 +3,7 @@ import { API_BASE, apiFetch, fetchBlobUrl } from "../config";
 import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
+import XRayViewer from "./XRayViewer";
 import "./../styles/TestLab.css";
 
 const TestLab = () => {
@@ -238,7 +239,7 @@ const TestLab = () => {
                 </div>
 
                 <div className="image-wrapper">
-                  <img src={displayedImage} alt="Chest Scan with Grad-CAM++ Localization" />
+                  <XRayViewer src={displayedImage} alt="Chest Scan with Grad-CAM++ Localization" />
                 </div>
 
                 {result.pdfUrl && (

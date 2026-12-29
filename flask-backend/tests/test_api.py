@@ -74,6 +74,12 @@ def _fake_run_model(image_path, patient_id="Unknown", report_uid=None, model_mod
 
 
 fake_test_mod.run_model.side_effect = _fake_run_model
+fake_test_mod.validate_xray_image.return_value = {
+    "valid": True,
+    "reason": None,
+    "metrics": {"width": 512, "height": 512},
+    "warnings": [],
+}
 sys.modules["test"] = fake_test_mod
 
 import app as backend  # noqa: E402
@@ -145,6 +151,32 @@ class RespiGuardApiTests(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(bad_ext.status_code, 400)
+
+        # Quality gate rejection deletes temp upload and returns 400
+        before = set(os.listdir(backend.UPLOAD_DIR))
+        fake_test_mod.validate_xray_image.return_value = {
+            "valid": False,
+            "reason": "Color image detected.",
+            "metrics": {"colorSpread": 42.0},
+            "warnings": [],
+        }
+        try:
+            rejected = self.client.post(
+                "/api/submit-scan",
+                headers=self.headers,
+                data={"patientId": "102", "patientName": "Y", "scanFile": (io.BytesIO(b"\xff\xd8\xff"), "selfie.jpg")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(rejected.status_code, 400)
+            self.assertIn("Color image", rejected.get_json()["error"])
+            self.assertEqual(set(os.listdir(backend.UPLOAD_DIR)), before)
+        finally:
+            fake_test_mod.validate_xray_image.return_value = {
+                "valid": True,
+                "reason": None,
+                "metrics": {"width": 512, "height": 512},
+                "warnings": [],
+            }
 
     def test_full_scan_lifecycle_and_filters(self):
         sub = self.client.post(

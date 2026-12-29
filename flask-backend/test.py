@@ -169,6 +169,124 @@ def _resolve_active_models(model_mode):
     raise RuntimeError("No chest X-ray models are loaded.")
 
 
+def validate_xray_image(
+    image_path,
+    min_dim=128,
+    min_aspect=0.45,
+    max_aspect=2.2,
+    min_gray_std=10.0,
+    min_dynamic_range=35.0,
+    max_color_spread=10.0,
+    max_colored_fraction=0.08,
+    min_sharpness=8.0,
+):
+    """Sanity and quality gate rejecting corrupted, blank, blurry, or color non-X-ray uploads.
+
+    Thresholds were calibrated on 100 real VinDr-CXR test radiographs
+    (min_dim=1993, aspect=0.78..1.22, gray_std>=17.6, dyn_range>=65, rgb_spread=0.00, lap_var>=19.7).
+    """
+    if not image_path or not os.path.isfile(image_path):
+        return {"valid": False, "reason": "Image file not found.", "metrics": {}, "warnings": []}
+
+    img = cv2.imread(image_path, cv2.IMREAD_UNCHANGED)
+    if img is None or img.size == 0:
+        return {
+            "valid": False,
+            "reason": "File could not be decoded as a valid image.",
+            "metrics": {},
+            "warnings": [],
+        }
+
+    h, w = img.shape[:2]
+    aspect = w / float(h) if h else 0.0
+
+    # Handle grayscale, 16-bit, BGR, and BGRA consistently
+    is_color = False
+    color_spread = 0.0
+    colored_fraction = 0.0
+    if img.ndim == 3:
+        channels = img[:, :, :3]
+        if channels.dtype == np.uint16:
+            ch_u8 = (channels / 256.0).astype(np.float32)
+        else:
+            ch_u8 = channels.astype(np.float32)
+        spread = ch_u8.max(axis=2) - ch_u8.min(axis=2)
+        color_spread = float(spread.mean())
+        colored_fraction = float((spread > 25.0).mean())
+        is_color = color_spread > max_color_spread or colored_fraction > max_colored_fraction
+        gray_f = ch_u8.mean(axis=2)
+    else:
+        gray_f = (img / 256.0).astype(np.float32) if img.dtype == np.uint16 else img.astype(np.float32)
+
+    gray_std = float(gray_f.std())
+    p2, p98 = np.percentile(gray_f, [2, 98])
+    dyn_range = float(p98 - p2)
+
+    scale = min(1.0, 512.0 / float(max(h, w)))
+    gray_u8 = np.clip(gray_f, 0, 255).astype(np.uint8)
+    small = cv2.resize(gray_u8, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
+    sharpness = float(cv2.Laplacian(small, cv2.CV_64F).var())
+
+    metrics = {
+        "width": int(w),
+        "height": int(h),
+        "aspectRatio": round(aspect, 2),
+        "grayStd": round(gray_std, 1),
+        "dynamicRange": round(dyn_range, 1),
+        "colorSpread": round(color_spread, 2),
+        "coloredFraction": round(colored_fraction, 3),
+        "sharpness": round(sharpness, 1),
+    }
+
+    if min(h, w) < min_dim:
+        return {
+            "valid": False,
+            "reason": f"Image resolution ({w}x{h}) is too small for chest X-ray screening (minimum {min_dim}x{min_dim}px).",
+            "metrics": metrics,
+            "warnings": [],
+        }
+
+    if aspect < min_aspect or aspect > max_aspect:
+        return {
+            "valid": False,
+            "reason": f"Unusual image aspect ratio ({aspect:.2f}). Upload a standard PA/AP chest radiograph.",
+            "metrics": metrics,
+            "warnings": [],
+        }
+
+    if is_color:
+        return {
+            "valid": False,
+            "reason": "Color image detected. Chest X-rays should be grayscale radiographs (non-X-ray photo rejected).",
+            "metrics": metrics,
+            "warnings": [],
+        }
+
+    if gray_std < min_gray_std or dyn_range < min_dynamic_range:
+        return {
+            "valid": False,
+            "reason": "Image appears blank or has extremely low contrast. Please upload a clear chest X-ray.",
+            "metrics": metrics,
+            "warnings": [],
+        }
+
+    if sharpness < min_sharpness:
+        return {
+            "valid": False,
+            "reason": "Image is severely blurred or low detail. Please upload a sharper chest radiograph.",
+            "metrics": metrics,
+            "warnings": [],
+        }
+
+    warnings_list = []
+    if sharpness < 18.0:
+        warnings_list.append("Mild softness detected; verify radiograph focus.")
+    if dyn_range < 60.0:
+        warnings_list.append("Relatively low contrast detected; ensure proper exposure.")
+
+    return {"valid": True, "reason": None, "metrics": metrics, "warnings": warnings_list}
+
+
 def _preprocess_image(image_path, resolution):
     """Load, normalize to [-1024, 1024], center-crop square, and resize cleanly."""
     raw = skimage.io.imread(image_path)

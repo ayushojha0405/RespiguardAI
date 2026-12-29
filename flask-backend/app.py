@@ -14,7 +14,7 @@ from werkzeug.security import check_password_hash
 from werkzeug.utils import secure_filename
 import jwt
 
-from test import get_model_status, run_model
+from test import get_model_status, run_model, validate_xray_image
 
 # --- Paths & App Config ---
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
@@ -506,6 +506,22 @@ def submit_scan(current_user):
         abs_image_path = os.path.join(UPLOAD_DIR, unique_name)
         file.save(abs_image_path)
 
+        quality = validate_xray_image(abs_image_path)
+        if not quality.get("valid", False):
+            try:
+                os.remove(abs_image_path)
+            except OSError:
+                pass
+            return (
+                jsonify(
+                    {
+                        "error": quality.get("reason") or "Uploaded file failed X-ray quality check.",
+                        "qualityMetrics": quality.get("metrics", {}),
+                    }
+                ),
+                400,
+            )
+
         patient = db.session.get(Patient, patient_id_val)
         if not patient:
             patient = Patient(
@@ -540,6 +556,7 @@ def submit_scan(current_user):
                     "message": "Scan submitted successfully",
                     "scanId": new_scan.id,
                     "scan": _serialize_scan(new_scan),
+                    "qualityWarnings": quality.get("warnings", []),
                 }
             ),
             200,

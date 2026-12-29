@@ -1,15 +1,12 @@
 import React, { useEffect, useState } from "react";
-import doctorData from "../DoctorData.json";
-import { API_BASE, fetchBlobUrl, getAuthHeaders } from "../config";
+import { API_BASE, apiFetch, fetchBlobUrl } from "../config";
+import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/TestLab.css";
 
 const TestLab = () => {
-  const _username = localStorage.getItem("doctorUsername");
-  let doctorUsername =
-    doctorData.find((d) => d.username === _username)?.fullname || _username || "Doctor";
-  doctorUsername = doctorUsername.replace(/^Dr\.\s*/i, "");
+  const doctorUsername = useDoctorName();
 
   const [modelMode, setModelMode] = useState("ensemble");
   const [modelStatus, setModelStatus] = useState(null);
@@ -32,9 +29,8 @@ const TestLab = () => {
     setError(null);
 
     try {
-      const response = await fetch(
-        `${API_BASE}/api/random-test?modelMode=${encodeURIComponent(modelMode)}`,
-        { headers: getAuthHeaders() }
+      const response = await apiFetch(
+        `/api/random-test?modelMode=${encodeURIComponent(modelMode)}`
       );
       const data = await response.json();
       if (!response.ok) {

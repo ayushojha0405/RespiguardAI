@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { API_BASE, fetchBlobUrl, getAuthHeaders } from "../config";
+import { apiFetch, fetchBlobUrl } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 
@@ -24,9 +24,7 @@ const FinalReport = () => {
       setError(null);
       try {
         if (scanIdParam) {
-          const res = await fetch(`${API_BASE}/api/scans/${scanIdParam}`, {
-            headers: getAuthHeaders(),
-          });
+          const res = await apiFetch(`/api/scans/${scanIdParam}`);
           if (!res.ok) throw new Error("Could not load scan report.");
           const data = await res.json();
           if (!active) return;

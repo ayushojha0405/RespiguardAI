@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { API_BASE, getAuthHeaders } from "../config";
+import { apiFetch, setCachedDoctorName } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "../styles/MyProfile.css";
@@ -24,7 +24,7 @@ const MyProfile = () => {
   const [status, setStatus] = useState(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/profile`, { headers: getAuthHeaders() })
+    apiFetch("/api/profile")
       .then((res) => {
         if (!res.ok) throw new Error("Failed to load profile.");
         return res.json();
@@ -32,6 +32,7 @@ const MyProfile = () => {
       .then((data) => {
         setProfile(data);
         setDraft(data);
+        setCachedDoctorName(data.fullname);
       })
       .catch((err) => setStatus({ type: "error", message: err.message }));
   }, []);
@@ -41,15 +42,16 @@ const MyProfile = () => {
     setSaving(true);
     setStatus(null);
     try {
-      const res = await fetch(`${API_BASE}/api/profile`, {
+      const res = await apiFetch("/api/profile", {
         method: "PUT",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(draft),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to update profile.");
       setProfile(data);
       setDraft(data);
+      setCachedDoctorName(data.fullname);
       setEditing(false);
       setStatus({ type: "success", message: "Profile updated successfully." });
     } catch (err) {

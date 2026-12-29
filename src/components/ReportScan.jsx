@@ -1,16 +1,13 @@
 import React, { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import doctorData from "../DoctorData.json";
-import { API_BASE, getAuthHeaders } from "../config";
+import { apiFetch } from "../config";
+import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/ReportScan.css";
 
 const ReportScan = () => {
-  const _username = localStorage.getItem("doctorUsername");
-  let doctorUsername =
-    doctorData.find((d) => d.username === _username)?.fullname || _username || "Doctor";
-  doctorUsername = doctorUsername.replace(/^Dr\.\s*/i, "");
+  const doctorUsername = useDoctorName();
   const navigate = useNavigate();
   const fileInputRef = useRef(null);
 
@@ -42,9 +39,8 @@ const ReportScan = () => {
     setStatus(null);
 
     try {
-      const response = await fetch(`${API_BASE}/api/submit-scan`, {
+      const response = await apiFetch("/api/submit-scan", {
         method: "POST",
-        headers: getAuthHeaders(),
         body: formData,
       });
       const data = await response.json();

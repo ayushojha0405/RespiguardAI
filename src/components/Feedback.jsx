@@ -1,15 +1,12 @@
 import React, { useEffect, useState } from "react";
-import doctorData from "../DoctorData.json";
-import { API_BASE, getAuthHeaders } from "../config";
+import { apiFetch } from "../config";
+import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "../styles/Dashboard.css";
 
 const Feedback = () => {
-  const _username = localStorage.getItem("doctorUsername");
-  let doctorUsername =
-    doctorData.find((d) => d.username === _username)?.fullname || _username || "Doctor";
-  doctorUsername = doctorUsername.replace(/^Dr\.\s*/i, "");
+  const doctorUsername = useDoctorName();
 
   const [rating, setRating] = useState(5);
   const [comments, setComments] = useState("");
@@ -20,7 +17,7 @@ const Feedback = () => {
 
   const loadFeedback = async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/feedback`, { headers: getAuthHeaders() });
+      const res = await apiFetch("/api/feedback");
       if (res.ok) setRecentFeedback(await res.json());
     } catch {
       // non-fatal
@@ -36,9 +33,9 @@ const Feedback = () => {
     setSubmitting(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/feedback`, {
+      const res = await apiFetch("/api/feedback", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rating, comments }),
       });
       const data = await res.json();

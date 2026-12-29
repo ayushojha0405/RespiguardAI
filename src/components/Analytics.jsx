@@ -14,7 +14,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { API_BASE, getAuthHeaders } from "../config";
+import { apiFetch } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "../styles/Dashboard.css";
@@ -26,7 +26,7 @@ const Analytics = () => {
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/analytics`, { headers: getAuthHeaders() })
+    apiFetch("/api/analytics")
       .then((res) => {
         if (!res.ok) throw new Error("Could not fetch analytics.");
         return res.json();

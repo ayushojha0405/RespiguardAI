@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { API_BASE, fetchBlobUrl, getAuthHeaders } from "../config";
+import { apiFetch, fetchBlobUrl } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/Check.css";
@@ -40,9 +40,7 @@ const Check = () => {
 
   const fetchPendingScans = async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/pending-scans`, {
-        headers: getAuthHeaders(),
-      });
+      const response = await apiFetch("/api/pending-scans");
       if (response.ok) {
         const data = await response.json();
         setReports(data);
@@ -60,9 +58,8 @@ const Check = () => {
   const handleDelete = async (scanId) => {
     setError(null);
     try {
-      const response = await fetch(`${API_BASE}/api/scans/${scanId}`, {
+      const response = await apiFetch(`/api/scans/${scanId}`, {
         method: "DELETE",
-        headers: getAuthHeaders(),
       });
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
@@ -79,9 +76,9 @@ const Check = () => {
     setRunningId(report.id);
     setError(null);
     try {
-      const response = await fetch(`${API_BASE}/run-test`, {
+      const response = await apiFetch("/run-test", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scanId: report.id, modelMode }),
       });
 

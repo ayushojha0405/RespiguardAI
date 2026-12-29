@@ -14,8 +14,8 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import doctorData from "../DoctorData.json";
-import { API_BASE, getAuthHeaders } from "../config";
+import { apiFetch } from "../config";
+import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/Dashboard.css";
@@ -23,16 +23,13 @@ import "./../styles/Dashboard.css";
 const COLORS = ["#1ca6c9", "#36bfe3", "#105c70"];
 
 const Dashboard = () => {
-  const _username = localStorage.getItem("doctorUsername");
-  let doctorUsername =
-    doctorData.find((d) => d.username === _username)?.fullname || _username || "Doctor";
-  doctorUsername = doctorUsername.replace(/^Dr\.\s*/i, "");
+  const doctorUsername = useDoctorName();
 
   const [analytics, setAnalytics] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/analytics`, { headers: getAuthHeaders() })
+    apiFetch("/api/analytics")
       .then((res) => {
         if (!res.ok) throw new Error("Failed to load live analytics.");
         return res.json();

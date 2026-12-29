@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { API_BASE, fetchBlobUrl, getAuthHeaders } from "../config";
+import { apiFetch, fetchBlobUrl } from "../config";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/History.css";
@@ -20,9 +20,7 @@ const History = () => {
       if (modelFilter !== "all") params.set("modelMode", modelFilter);
       const qs = params.toString() ? `?${params.toString()}` : "";
 
-      const response = await fetch(`${API_BASE}/api/history${qs}`, {
-        headers: getAuthHeaders(),
-      });
+      const response = await apiFetch(`/api/history${qs}`);
       if (response.ok) {
         setReports(await response.json());
         setError(null);
@@ -57,9 +55,9 @@ const History = () => {
     setRerunningId(report.id);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/run-test`, {
+      const res = await apiFetch("/run-test", {
         method: "POST",
-        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scanId: report.id, modelMode: "ensemble" }),
       });
       const data = await res.json();
@@ -77,9 +75,8 @@ const History = () => {
 
   const handleDelete = async (scanId) => {
     try {
-      const res = await fetch(`${API_BASE}/api/scans/${scanId}`, {
+      const res = await apiFetch(`/api/scans/${scanId}`, {
         method: "DELETE",
-        headers: getAuthHeaders(),
       });
       if (res.ok) {
         setReports((prev) => prev.filter((r) => r.id !== scanId));

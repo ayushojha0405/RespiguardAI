@@ -326,6 +326,39 @@ class RespiGuardApiTests(unittest.TestCase):
         # Clean up test row
         self.client.delete(f"/api/scans/{body['scanId']}", headers=self.headers)
 
+    def test_longitudinal_patient_scans(self):
+        self.assertEqual(self.client.get("/api/patients/999999/scans", headers=self.headers).status_code, 404)
+        ids = []
+        for idx in range(2):
+            sub = self.client.post(
+                "/api/submit-scan",
+                headers=self.headers,
+                data={
+                    "patientId": "9010",
+                    "patientName": "Repeat Miner",
+                    "age": "55",
+                    "gender": "Male",
+                    "examDate": f"2026-12-2{idx + 1}",
+                    "scanFile": (io.BytesIO(b"\xff\xd8\xff\xe0"), f"visit{idx + 1}.jpg"),
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(sub.status_code, 200)
+            sid = sub.get_json()["scanId"]
+            ids.append(sid)
+            rt = self.client.post("/run-test", headers=self.headers, json={"scanId": sid, "modelMode": "ensemble"})
+            self.assertEqual(rt.status_code, 200)
+
+        res = self.client.get("/api/patients/9010/scans", headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["totalScans"], 2)
+        self.assertEqual([s["id"] for s in body["scans"]], ids)
+        self.assertEqual(body["scans"][0]["patientScanCount"], 2)
+
+        for sid in ids:
+            self.assertEqual(self.client.delete(f"/api/scans/{sid}", headers=self.headers).status_code, 200)
+
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))
         self.assertIsNone(backend._resolve_upload_path("C:/Windows/System32/cmd.exe"))

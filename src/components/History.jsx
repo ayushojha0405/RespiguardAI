@@ -206,6 +206,15 @@ const History = () => {
                           >
                             View
                           </button>
+                          {report.patientScanCount >= 2 && (
+                            <button
+                              type="button"
+                              onClick={() => navigate(`/compare?patientId=${report.patientId}`)}
+                              style={{ background: "#0f766e", color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", cursor: "pointer", fontSize: "0.8rem" }}
+                            >
+                              Compare
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleRerun(report)}

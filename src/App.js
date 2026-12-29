@@ -12,6 +12,7 @@ import Check from "./components/Check";
 import FinalReport from "./components/FinalReport";
 import MyProfile from "./components/MyProfile";
 import Analytics from "./components/Analytics";
+import CompareScans from "./components/CompareScans";
 import Feedback from "./components/Feedback";
 import "./App.css";
 
@@ -37,6 +38,7 @@ function App() {
         <Route path="/Check" element={<ProtectedRoute><Check /></ProtectedRoute>} />
         <Route path="/helpdocs" element={<ProtectedRoute><HelpDocs /></ProtectedRoute>} />
         <Route path="/final-report" element={<ProtectedRoute><FinalReport /></ProtectedRoute>} />
+        <Route path="/compare" element={<ProtectedRoute><CompareScans /></ProtectedRoute>} />
         <Route path="/myprofile" element={<ProtectedRoute><MyProfile /></ProtectedRoute>} />
         <Route path="/analytics" element={<ProtectedRoute><Analytics /></ProtectedRoute>} />
         <Route path="/feedback" element={<ProtectedRoute><Feedback /></ProtectedRoute>} />

@@ -207,6 +207,24 @@ const FinalReport = () => {
                 <span style={{ background: badge.bg, color: badge.color, padding: "6px 12px", borderRadius: "999px", fontSize: "0.85rem", fontWeight: 600 }}>
                   Review: {badge.label}
                 </span>
+                {scan.patientId && scan.patientScanCount >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/compare?patientId=${scan.patientId}`)}
+                    style={{
+                      background: "#0284c7",
+                      color: "#fff",
+                      border: "none",
+                      padding: "6px 12px",
+                      borderRadius: "999px",
+                      fontSize: "0.82rem",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Compare Prior ({scan.patientScanCount} scans)
+                  </button>
+                )}
               </div>
 
               {activeImageUrl && (

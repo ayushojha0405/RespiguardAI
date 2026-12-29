@@ -323,9 +323,19 @@ def _serialize_scan(scan, include_full_report=False):
         if confidence_score is None:
             confidence_score = fallback_conf
 
+    patient_scan_count = (
+        ScanHistory.query.filter(
+            ScanHistory.patient_id == scan.patient_id,
+            ScanHistory.ai_prediction.isnot(None),
+        ).count()
+        if scan.patient_id
+        else 0
+    )
+
     payload = {
         "id": scan.id,
         "patientId": scan.patient_id,
+        "patientScanCount": patient_scan_count,
         "patientName": patient.full_name if patient else "Unknown",
         "age": patient.age if patient else None,
         "gender": (patient.gender if patient and patient.gender else "Not recorded"),
@@ -749,6 +759,37 @@ def get_scan(current_user, scan_id):
     if not scan:
         return jsonify({"error": "Scan not found"}), 404
     return jsonify(_serialize_scan(scan, include_full_report=True)), 200
+
+
+@app.route("/api/patients/<int:patient_id>/scans", methods=["GET"])
+@token_required
+def get_patient_scans(current_user, patient_id):
+    patient = db.session.get(Patient, patient_id)
+    if not patient:
+        return jsonify({"error": "Patient not found"}), 404
+    scans = (
+        ScanHistory.query.filter(
+            ScanHistory.patient_id == patient_id,
+            ScanHistory.ai_prediction.isnot(None),
+        )
+        .order_by(ScanHistory.timestamp.asc(), ScanHistory.id.asc())
+        .all()
+    )
+    return (
+        jsonify(
+            {
+                "patient": {
+                    "id": patient.id,
+                    "fullName": patient.full_name,
+                    "age": patient.age,
+                    "gender": patient.gender or "Not recorded",
+                },
+                "totalScans": len(scans),
+                "scans": [_serialize_scan(s, include_full_report=True) for s in scans],
+            }
+        ),
+        200,
+    )
 
 
 VALID_REVIEW_STATUSES = {"pending", "confirmed", "false_positive", "follow_up"}

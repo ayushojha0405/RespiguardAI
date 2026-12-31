@@ -1,4 +1,5 @@
 import datetime
+import math
 import os
 import re
 import threading
@@ -76,6 +77,16 @@ BOX_PALETTE_BGR = [
     (246, 92, 139),   # violet
 ]
 
+VIT_MODEL_NAME = os.environ.get("VIT_MODEL_NAME", "").strip()
+VIT_CHECKPOINT_PATH = os.environ.get("VIT_CHECKPOINT_PATH", "").strip()
+VIT_RESOLUTION = int(os.environ.get("VIT_RESOLUTION", "224"))
+VIT_LABELS_ENV = os.environ.get("VIT_LABELS", "").strip()
+VIT_LABELS = (
+    [lbl.strip() for lbl in VIT_LABELS_ENV.split(",") if lbl.strip()]
+    if VIT_LABELS_ENV
+    else list(xrv.datasets.default_pathologies)
+)
+
 MODEL_SPECS = {
     "resnet50": {
         "label": "ResNet-50 (512x512, VinDr-CXR cohort)",
@@ -86,6 +97,11 @@ MODEL_SPECS = {
         "label": "DenseNet-121 (224x224, multi-cohort)",
         "resolution": 224,
         "weight": 0.35,
+    },
+    "vit": {
+        "label": f"Vision Transformer ({VIT_MODEL_NAME or 'not configured'}, {VIT_RESOLUTION}x{VIT_RESOLUTION})",
+        "resolution": VIT_RESOLUTION,
+        "weight": 0.50,
     },
 }
 
@@ -111,6 +127,40 @@ DETECTOR_MODEL = None
 SUPERVISED_DETECTOR_PATH = os.environ.get("SUPERVISED_DETECTOR_PATH", "").strip()
 SUPERVISED_DETECTOR_CONF = float(os.environ.get("SUPERVISED_DETECTOR_CONF", "0.25"))
 SUPERVISED_DETECTOR_IOU = float(os.environ.get("SUPERVISED_DETECTOR_IOU", "0.45"))
+
+
+def _load_vit_backbone():
+    """Lazily load an optional timm Vision Transformer / Swin CXR backbone when configured."""
+    if not VIT_MODEL_NAME:
+        return
+    if VIT_CHECKPOINT_PATH and not os.path.isfile(VIT_CHECKPOINT_PATH):
+        msg = f"ViT checkpoint not found: {VIT_CHECKPOINT_PATH}"
+        MODEL_ERRORS["vit"] = msg
+        print(f"[RespiGuard] {msg}; ViT mode unavailable.")
+        return
+    try:
+        import timm
+
+        model = timm.create_model(
+            VIT_MODEL_NAME,
+            pretrained=not bool(VIT_CHECKPOINT_PATH),
+            num_classes=len(VIT_LABELS),
+            in_chans=3,
+        )
+        if VIT_CHECKPOINT_PATH:
+            state = torch.load(VIT_CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+            if isinstance(state, dict) and "state_dict" in state:
+                state = state["state_dict"]
+            model.load_state_dict(state, strict=False)
+        model.pathologies = list(VIT_LABELS)
+        model.op_threshs = None
+        model = model.to(DEVICE)
+        model.eval()
+        MODELS["vit"] = model
+        print(f"[RespiGuard] ViT backbone ready: {VIT_MODEL_NAME} ({VIT_RESOLUTION}px)")
+    except Exception as exc:
+        MODEL_ERRORS["vit"] = str(exc)
+        print(f"[RespiGuard] ViT backbone unavailable ({exc}); CNN modes remain active.")
 
 
 def _load_supervised_detector():
@@ -170,6 +220,7 @@ def _load_models():
             MODEL_ERRORS["pspnet_seg"] = str(exc)
             print(f"[RespiGuard] PSPNet unavailable ({exc}); will use elliptical thorax fallback.")
 
+    _load_vit_backbone()
     _load_supervised_detector()
 
 
@@ -216,6 +267,13 @@ def get_model_status():
     else:
         det_status = "not_configured"
         loc_desc = "Thorax-masked Grad-CAM++ heatmaps & contour bounding boxes"
+    has_ensemble = "resnet50" in MODELS and "densenet121" in MODELS
+    if "vit" in MODELS:
+        vit_status = "active"
+    elif VIT_MODEL_NAME:
+        vit_status = "unavailable"
+    else:
+        vit_status = "not_configured"
     return {
         "device": DEVICE.type,
         "deviceName": DEVICE_NAME,
@@ -226,12 +284,15 @@ def get_model_status():
         "supervisedDetectorCheckpoint": (
             os.path.basename(SUPERVISED_DETECTOR_PATH) if DETECTOR_MODEL is not None else None
         ),
+        "vitBackbone": vit_status,
+        "vitModelName": VIT_MODEL_NAME or None,
         "errors": MODEL_ERRORS,
-        "defaultMode": "ensemble" if len(loaded) == 2 else (loaded[0] if loaded else "unavailable"),
+        "defaultMode": "ensemble" if has_ensemble else (loaded[0] if loaded else "unavailable"),
         "availableModes": [
-            {"id": "ensemble", "label": "Dual-Model Ensemble (ResNet-50 512px + DenseNet-121 224px)", "available": len(loaded) == 2},
+            {"id": "ensemble", "label": "Dual-Model Ensemble (ResNet-50 512px + DenseNet-121 224px)", "available": has_ensemble},
             {"id": "resnet50", "label": "ResNet-50 (512x512, high-res)", "available": "resnet50" in MODELS},
             {"id": "densenet121", "label": "DenseNet-121 (224x224, baseline)", "available": "densenet121" in MODELS},
+            {"id": "vit", "label": MODEL_SPECS["vit"]["label"], "available": "vit" in MODELS},
         ],
         "localizationMethod": loc_desc,
         "pathologiesCount": 18,
@@ -240,6 +301,8 @@ def get_model_status():
 
 def _resolve_active_models(model_mode):
     mode = (model_mode or "ensemble").lower()
+    if mode == "vit" and "vit" in MODELS:
+        return "vit", ["vit"], MODEL_SPECS["vit"]["label"]
     if mode == "resnet50" and "resnet50" in MODELS:
         return "resnet50", ["resnet50"], MODEL_SPECS["resnet50"]["label"]
     if mode == "densenet121" and "densenet121" in MODELS:
@@ -250,6 +313,8 @@ def _resolve_active_models(model_mode):
         return "resnet50", ["resnet50"], MODEL_SPECS["resnet50"]["label"]
     if "densenet121" in MODELS:
         return "densenet121", ["densenet121"], MODEL_SPECS["densenet121"]["label"]
+    if "vit" in MODELS:
+        return "vit", ["vit"], MODEL_SPECS["vit"]["label"]
     raise RuntimeError("No chest X-ray models are loaded.")
 
 
@@ -474,23 +539,92 @@ def _preprocess_image(image_path, resolution):
     return tensor, (orig_h, orig_w), (x0, y0, side)
 
 
-def _forward_logits_and_target(model_key, x):
-    """Return raw pre-sigmoid logits and the target spatial conv module for Grad-CAM++."""
-    model = MODELS[model_key]
-    if model_key == "resnet50":
-        target_layer = model.model.layer4
-        logits = model.model(x)
+def _preprocess_image_vit(image_path, resolution):
+    """Load, center-crop square, and ImageNet-normalize a 3-channel tensor for ViT/Swin models."""
+    raw = skimage.io.imread(image_path)
+    if raw is None:
+        raise ValueError(f"Could not read image: {image_path}")
+    if raw.ndim == 3:
+        if raw.shape[2] == 4:
+            raw = raw[:, :, :3]
+        raw_gray = raw.mean(axis=2)
     else:
-        target_layer = model.features.denseblock4
+        raw_gray = raw.astype(np.float32)
+
+    orig_h, orig_w = raw_gray.shape[:2]
+    max_val = 65535.0 if raw.dtype == np.uint16 else 255.0
+    gray_01 = np.clip(raw_gray.astype(np.float32) / max_val, 0.0, 1.0)
+
+    side = min(orig_h, orig_w)
+    y0 = (orig_h - side) // 2
+    x0 = (orig_w - side) // 2
+    crop = gray_01[y0 : y0 + side, x0 : x0 + side]
+    crop_resized = cv2.resize(crop, (resolution, resolution), interpolation=cv2.INTER_AREA)
+
+    rgb = np.stack([crop_resized, crop_resized, crop_resized], axis=0)
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)[:, None, None]
+    norm = (rgb - mean) / std
+    tensor = torch.from_numpy(norm).unsqueeze(0).to(DEVICE)
+    return tensor, (orig_h, orig_w), (x0, y0, side)
+
+
+def _reshape_vit_tokens_to_spatial(t):
+    """Convert ViT [B, N, C] patch tokens or Swin [B, H, W, C] features to [B, C, H, W]."""
+    if t.ndim == 4:
+        # Swin/ConvNeXt timm blocks sometimes emit NHWC (H == W and C > H)
+        if t.shape[1] == t.shape[2] and t.shape[3] > t.shape[1]:
+            return t.permute(0, 3, 1, 2).contiguous()
+        return t
+    if t.ndim == 3:
+        b, n, c = t.shape
+        root_n = int(round(math.sqrt(n)))
+        if root_n * root_n == n:
+            tokens = t
+            side = root_n
+        else:
+            root_no_cls = int(round(math.sqrt(max(0, n - 1))))
+            if root_no_cls * root_no_cls == n - 1:
+                tokens = t[:, 1:, :]
+                side = root_no_cls
+            else:
+                raise ValueError(f"Cannot reshape token sequence of length {n} to a square spatial grid.")
+        return tokens.reshape(b, side, side, c).permute(0, 3, 1, 2).contiguous()
+    raise ValueError(f"Unsupported activation rank for Grad-CAM++: {t.ndim}")
+
+
+def _get_target_layer(model_key, model):
+    if model_key == "resnet50":
+        return model.model.layer4
+    if model_key == "densenet121":
+        return model.features.denseblock4
+    if hasattr(model, "norm"):
+        return model.norm
+    if hasattr(model, "blocks") and len(model.blocks) > 0:
+        return getattr(model.blocks[-1], "norm1", model.blocks[-1])
+    if hasattr(model, "layers") and len(model.layers) > 0:
+        return model.layers[-1]
+    raise RuntimeError(f"Could not determine Grad-CAM++ target layer for model '{model_key}'.")
+
+
+def _forward_logits_and_target(model_key, x):
+    """Return raw pre-sigmoid logits and the target spatial module for Grad-CAM++."""
+    model = MODELS[model_key]
+    target_layer = _get_target_layer(model_key, model)
+    if model_key == "resnet50":
+        logits = model.model(x)
+    elif model_key == "densenet121":
         feats = model.features2(x)
         logits = model.classifier(feats)
+    else:
+        logits = model(x)
     return logits, target_layer
 
 
 def _compute_gradcam_pp(model_key, tensor, class_idx):
     """Compute Grad-CAM++ map on raw pre-sigmoid logits (avoids op_norm saturation)."""
     model = MODELS[model_key]
-    target_layer = model.model.layer4 if model_key == "resnet50" else model.features.denseblock4
+    target_layer = _get_target_layer(model_key, model)
 
     activations = {}
     gradients = {}
@@ -517,8 +651,8 @@ def _compute_gradcam_pp(model_key, tensor, class_idx):
         score = logits[0, class_idx]
         score.backward()
 
-        acts = activations["val"].detach().float()
-        grads = gradients["val"].detach().float()
+        acts = _reshape_vit_tokens_to_spatial(activations["val"].detach().float())
+        grads = _reshape_vit_tokens_to_spatial(gradients["val"].detach().float())
 
         grads_2 = grads.pow(2)
         grads_3 = grads.pow(3)
@@ -869,7 +1003,10 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
 
         for key in active_keys:
             res = MODEL_SPECS[key]["resolution"]
-            t_img, orig_hw, crop_box = _preprocess_image(image_path, res)
+            if key == "vit":
+                t_img, orig_hw, crop_box = _preprocess_image_vit(image_path, res)
+            else:
+                t_img, orig_hw, crop_box = _preprocess_image(image_path, res)
             tensors[key] = t_img
             per_model_preds[key] = _predict_single_model(key, t_img)
 

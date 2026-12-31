@@ -106,7 +106,13 @@ const TestLab = () => {
                 </strong>
               </p>
               <p style={{ color: "#105c70", marginBottom: "14px" }}>
-                Localization: <strong>Grad-CAM++ Heatmaps + Contour Bounding Boxes</strong> &nbsp;|&nbsp; Dataset: VinDr-CXR Test Split (3,000 images)
+                Localization:{" "}
+                <strong>
+                  {modelStatus?.supervisedDetector === "active"
+                    ? `Supervised Detector (${modelStatus.supervisedDetectorCheckpoint}) + Grad-CAM++`
+                    : "Grad-CAM++ Heatmaps + Contour Bounding Boxes"}
+                </strong>{" "}
+                &nbsp;|&nbsp; Dataset: VinDr-CXR Test Split (3,000 images)
               </p>
 
               <label htmlFor="model-mode-select" style={{ display: "block", color: "#105c70", fontWeight: 600, marginBottom: "8px" }}>
@@ -129,6 +135,17 @@ const TestLab = () => {
                 <option value="ensemble">Dual-Model Ensemble: ResNet-50 (512px) + DenseNet-121 (224px)</option>
                 <option value="resnet50">ResNet-50 (512x512, high-res VinDr cohort)</option>
                 <option value="densenet121">DenseNet-121 (224x224, multi-cohort baseline)</option>
+                {(() => {
+                  const vitMode = (modelStatus?.availableModes || []).find((m) => m.id === "vit");
+                  const vitReady = Boolean(vitMode?.available);
+                  return (
+                    <option value="vit" disabled={!vitReady}>
+                      {vitReady
+                        ? vitMode.label
+                        : "Vision Transformer / Swin (not configured — set VIT_MODEL_NAME)"}
+                    </option>
+                  );
+                })()}
               </select>
 
               <button type="submit" className="submit-btn" disabled={loading}>

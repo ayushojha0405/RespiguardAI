@@ -65,6 +65,34 @@ def compute_auroc(y_true, y_score):
     return float((pos_rank_sum - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
+def calibrate_youden_threshold(y_true, y_score):
+    """Find optimal operating threshold maximizing Youden's J = TPR - FPR (no sklearn needed)."""
+    y_true = np.asarray(y_true, dtype=np.int32)
+    y_score = np.asarray(y_score, dtype=np.float64)
+    n_pos = int((y_true == 1).sum())
+    n_neg = int((y_true == 0).sum())
+    if n_pos == 0 or n_neg == 0:
+        return None
+
+    unique_scores = np.unique(y_score)
+    best = {"threshold": 0.5, "sensitivity": 0.0, "specificity": 0.0, "youdenJ": -1.0}
+    for thr in unique_scores:
+        pred = y_score >= thr
+        tp = int((pred & (y_true == 1)).sum())
+        tn = int((~pred & (y_true == 0)).sum())
+        tpr = tp / float(n_pos)
+        tnr = tn / float(n_neg)
+        j = tpr + tnr - 1.0
+        if j > best["youdenJ"]:
+            best = {
+                "threshold": round(float(thr), 4),
+                "sensitivity": round(tpr, 4),
+                "specificity": round(tnr, 4),
+                "youdenJ": round(j, 4),
+            }
+    return best
+
+
 def box_iou(a, b):
     ix1 = max(a[0], b[0])
     iy1 = max(a[1], b[1])
@@ -177,10 +205,14 @@ def evaluate_mode(mode, samples, labels_by_id, gt_boxes, threshold=0.5):
                 ious.append(best_iou)
 
     per_class_auroc = {}
+    optimal_thresholds = {}
     for cls in target_classes:
         auc = compute_auroc(y_true[cls], y_score[cls])
         if auc is not None:
             per_class_auroc[cls] = round(auc, 4)
+        cal = calibrate_youden_threshold(y_true[cls], y_score[cls])
+        if cal is not None:
+            optimal_thresholds[cls] = cal
 
     macro_auroc = round(statistics.mean(per_class_auroc.values()), 4) if per_class_auroc else None
     precision = tp / float(tp + fp) if (tp + fp) else 0.0
@@ -192,6 +224,7 @@ def evaluate_mode(mode, samples, labels_by_id, gt_boxes, threshold=0.5):
         "samplesEvaluated": len(samples),
         "macroAUROC": macro_auroc,
         "perClassAUROC": per_class_auroc,
+        "optimalThresholds": optimal_thresholds,
         "microPrecision": round(precision, 4),
         "microRecall": round(recall, 4),
         "microF1": round(f1, 4),
@@ -212,6 +245,11 @@ def main():
     parser.add_argument("--limit", type=int, default=200, help="Max images to evaluate (0 = all).")
     parser.add_argument("--threshold", type=float, default=0.5)
     parser.add_argument("--out", default="eval_outputs/benchmark.json")
+    parser.add_argument(
+        "--calibrate-out",
+        default=None,
+        help="Optional path to export calibrated per-class thresholds JSON for the ensemble.",
+    )
     args = parser.parse_args()
 
     labels_by_id = load_labels(args.labels_csv)
@@ -240,6 +278,20 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)
+
+    if args.calibrate_out:
+        preferred = next(
+            (b for b in results["benchmarks"] if b["mode"] == "ensemble"),
+            results["benchmarks"][0],
+        )
+        cal_map = {
+            cls: info["threshold"]
+            for cls, info in preferred.get("optimalThresholds", {}).items()
+        }
+        os.makedirs(os.path.dirname(os.path.abspath(args.calibrate_out)), exist_ok=True)
+        with open(args.calibrate_out, "w", encoding="utf-8") as cf:
+            json.dump(cal_map, cf, indent=2)
+        print(f"Saved calibrated thresholds ({preferred['mode']}) to {args.calibrate_out}")
 
     print(f"\nSaved benchmark report to {args.out}")
     print(f"{'Mode':14s} | {'AUROC':7s} | {'F1':7s} | {'Prec':7s} | {'Rec':7s} | {'Lat(ms)':8s} | {'PointGame':9s} | {'mIoU':7s}")

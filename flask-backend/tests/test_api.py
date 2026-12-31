@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest import mock
 
 from werkzeug.security import generate_password_hash
@@ -358,6 +359,50 @@ class RespiGuardApiTests(unittest.TestCase):
 
         for sid in ids:
             self.assertEqual(self.client.delete(f"/api/scans/{sid}", headers=self.headers).status_code, 200)
+
+    def test_batch_upload_multifile_and_zip(self):
+        # 1. Multi-file upload: 1 valid image + 1 unsupported extension
+        mf = self.client.post(
+            "/api/submit-batch",
+            headers=self.headers,
+            data={
+                "campLabel": "Shift A",
+                "patientIdStart": "9500",
+                "examDate": "2026-12-29",
+                "scanFiles": [
+                    (io.BytesIO(b"\xff\xd8\xff\xe0"), "worker1.jpg"),
+                    (io.BytesIO(b"hello"), "notes.txt"),
+                ],
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(mf.status_code, 200)
+        mf_json = mf.get_json()
+        self.assertEqual(mf_json["queuedCount"], 1)
+        self.assertEqual(mf_json["rejectedCount"], 1)
+        self.assertEqual(mf_json["queued"][0]["patientId"], 9500)
+
+        # 2. ZIP upload with valid jpg + __MACOSX noise + zip-slip attempt
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("camp/worker2.jpg", b"\xff\xd8\xff\xe0")
+            zf.writestr("__MACOSX/._worker2.jpg", b"junk")
+            zf.writestr("../../evil.exe", b"nope")
+        zbuf.seek(0)
+        zr = self.client.post(
+            "/api/submit-batch",
+            headers=self.headers,
+            data={"campLabel": "Shift B", "zipFile": (zbuf, "camp.zip")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(zr.status_code, 200)
+        zr_json = zr.get_json()
+        self.assertEqual(zr_json["queuedCount"], 1)
+        self.assertEqual(zr_json["rejectedCount"], 1)
+        self.assertEqual(zr_json["rejected"][0]["filename"], "evil.exe")
+
+        for item in mf_json["queued"] + zr_json["queued"]:
+            self.assertEqual(self.client.delete(f"/api/scans/{item['scanId']}", headers=self.headers).status_code, 200)
 
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))

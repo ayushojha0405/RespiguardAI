@@ -5,6 +5,7 @@ import json
 import os
 import random
 import uuid
+import zipfile
 
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
@@ -56,7 +57,10 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL", "sqlite:///" + os.path.join(BASE_DIR, "respiguard.db")
 )
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
-app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # 20 MB
+app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB (20 MB per individual image)
+MAX_SINGLE_FILE_BYTES = 20 * 1024 * 1024
+MAX_BATCH_FILES = 50
+MAX_BATCH_TOTAL_BYTES = 150 * 1024 * 1024
 
 db = SQLAlchemy(app)
 
@@ -642,6 +646,192 @@ def submit_scan(current_user):
         return jsonify({"error": str(e)}), 500
 
 
+def _next_available_patient_id():
+    max_id = db.session.query(db.func.max(Patient.id)).scalar()
+    return max((max_id or 10000) + 1, 10001)
+
+
+def _ingest_single_image_bytes(raw_bytes, original_filename, patient_id_val, patient_name, exam_date, doctor_id):
+    """Validate, convert DICOM if needed, quality-check, and queue one ScanHistory row."""
+    base_name = os.path.basename(original_filename or "")
+    ext = os.path.splitext(base_name)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        return None, f"Unsupported file type ({ext or 'none'}). Allowed: .jpg, .jpeg, .png, .dcm."
+    if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
+        return None, "File exceeds the 20 MB per-image limit."
+    if not raw_bytes:
+        return None, "File is empty."
+
+    safe_name = secure_filename(base_name) or f"scan{ext}"
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dicom_meta = None
+
+    if ext in DICOM_EXTENSIONS:
+        stem = os.path.splitext(safe_name)[0] or "dicom"
+        raw_dcm_path = os.path.join(UPLOAD_DIR, f"tmp_{uuid.uuid4().hex[:12]}_{safe_name}")
+        abs_image_path = os.path.join(UPLOAD_DIR, f"upload_{uuid.uuid4().hex[:12]}_{stem}.png")
+        with open(raw_dcm_path, "wb") as f:
+            f.write(raw_bytes)
+        try:
+            dicom_meta = convert_dicom_to_png(raw_dcm_path, abs_image_path)
+        except Exception as dcm_err:
+            for p in (raw_dcm_path, abs_image_path):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            return None, f"Invalid DICOM file: {dcm_err}"
+        finally:
+            if os.path.exists(raw_dcm_path):
+                try:
+                    os.remove(raw_dcm_path)
+                except OSError:
+                    pass
+    else:
+        abs_image_path = os.path.join(UPLOAD_DIR, f"upload_{uuid.uuid4().hex[:12]}_{safe_name}")
+        with open(abs_image_path, "wb") as f:
+            f.write(raw_bytes)
+
+    quality = validate_xray_image(abs_image_path)
+    if not quality.get("valid", False):
+        try:
+            os.remove(abs_image_path)
+        except OSError:
+            pass
+        return None, quality.get("reason") or "Failed X-ray quality check."
+
+    patient = db.session.get(Patient, patient_id_val)
+    if not patient:
+        patient = Patient(id=patient_id_val, full_name=patient_name)
+        db.session.add(patient)
+        db.session.commit()
+
+    new_scan = ScanHistory(
+        patient_id=patient.id,
+        doctor_id=doctor_id,
+        image_path=_rel_path(abs_image_path),
+        exam_date=exam_date,
+        ai_prediction=None,
+        pdf_report_path=None,
+    )
+    db.session.add(new_scan)
+    db.session.commit()
+
+    return {
+        "scanId": new_scan.id,
+        "patientId": patient.id,
+        "patientName": patient.full_name,
+        "filename": base_name,
+        "warnings": quality.get("warnings", []),
+        "dicom": dicom_meta,
+    }, None
+
+
+@app.route("/api/submit-batch", methods=["POST"])
+@token_required
+def submit_batch(current_user):
+    """Queue multiple chest X-rays (multi-file upload or single ZIP archive) for screening."""
+    try:
+        exam_date = (request.form.get("examDate") or "").strip() or _utcnow().strftime("%Y-%m-%d")
+        camp_label = (request.form.get("campLabel") or "Screening").strip()[:60]
+        raw_start_id = (request.form.get("patientIdStart") or "").strip()
+
+        if raw_start_id:
+            try:
+                next_pid = int(raw_start_id)
+            except ValueError:
+                return jsonify({"error": "Starting Patient ID must be a valid number."}), 400
+        else:
+            next_pid = _next_available_patient_id()
+
+        candidates = []  # list of (filename, bytes_loader_or_bytes)
+        rejected = []
+
+        zip_upload = request.files.get("zipFile")
+        multi_files = request.files.getlist("scanFiles")
+
+        if zip_upload and zip_upload.filename:
+            if not zip_upload.filename.lower().endswith(".zip"):
+                return jsonify({"error": "Archive must be a .zip file."}), 400
+            try:
+                zf = zipfile.ZipFile(zip_upload.stream)
+            except zipfile.BadZipFile:
+                return jsonify({"error": "Uploaded file is not a valid ZIP archive."}), 400
+
+            with zf:
+                total_uncompressed = 0
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    norm_name = info.filename.replace("\\", "/")
+                    base = os.path.basename(norm_name)
+                    if not base or base.startswith(".") or "__MACOSX/" in norm_name:
+                        continue
+                    if len(candidates) + len(rejected) >= MAX_BATCH_FILES:
+                        rejected.append({"filename": base, "reason": f"Batch cap reached ({MAX_BATCH_FILES} files max)."})
+                        continue
+                    if info.file_size > MAX_SINGLE_FILE_BYTES:
+                        rejected.append({"filename": base, "reason": "File exceeds 20 MB limit inside ZIP."})
+                        continue
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > MAX_BATCH_TOTAL_BYTES:
+                        rejected.append({"filename": base, "reason": "ZIP uncompressed size cap exceeded (150 MB)."})
+                        break
+                    candidates.append((base, zf.read(info)))
+        elif multi_files:
+            for f in multi_files:
+                if not f.filename:
+                    continue
+                if len(candidates) + len(rejected) >= MAX_BATCH_FILES:
+                    rejected.append({"filename": os.path.basename(f.filename), "reason": f"Batch cap reached ({MAX_BATCH_FILES} files max)."})
+                    continue
+                raw = f.read()
+                candidates.append((os.path.basename(f.filename), raw))
+        else:
+            return jsonify({"error": "Provide one or more scanFiles or a zipFile."}), 400
+
+        if not candidates and not rejected:
+            return jsonify({"error": "No valid image files found in batch upload."}), 400
+
+        queued = []
+        for fname, raw_bytes in candidates:
+            pid = next_pid
+            stem = os.path.splitext(secure_filename(fname))[0] or f"scan_{pid}"
+            patient_name = f"{camp_label} — {stem}"[:100]
+            item, err = _ingest_single_image_bytes(
+                raw_bytes,
+                fname,
+                pid,
+                patient_name,
+                exam_date,
+                current_user.id,
+            )
+            if err:
+                rejected.append({"filename": fname, "reason": err})
+            else:
+                queued.append(item)
+                next_pid += 1
+
+        status_code = 200 if queued else 400
+        return (
+            jsonify(
+                {
+                    "message": f"Queued {len(queued)} scan(s); rejected {len(rejected)}.",
+                    "totalProcessed": len(queued) + len(rejected),
+                    "queuedCount": len(queued),
+                    "rejectedCount": len(rejected),
+                    "queued": queued,
+                    "rejected": rejected,
+                }
+            ),
+            status_code,
+        )
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/run-test", methods=["POST"])
 @token_required
 def run_test(current_user):
@@ -1105,7 +1295,7 @@ def update_profile(current_user):
 
 @app.errorhandler(413)
 def file_too_large(_err):
-    return jsonify({"error": "File too large. Maximum upload size is 20 MB."}), 413
+    return jsonify({"error": "Upload too large. Max 20 MB per image / 100 MB per batch."}), 413
 
 
 @app.errorhandler(404)

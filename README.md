@@ -57,14 +57,14 @@ Flask runs at `http://localhost:5000` (health check: `GET /api/health`).
 The backend probes CUDA safely at startup and falls back to CPU automatically if the GPU/driver is incompatible.  
 Set `RESPIGUARD_SECRET_KEY` in production instead of the dev fallback key.
 
-### 2. Frontend (React)
+### 2. Frontend (React + Vite)
 
 ```bash
 npm install
-npm start
+npm start        # or: npm run dev
 ```
 
-React runs at `http://localhost:3000`.
+React runs at `http://localhost:3000` (override API URL via `VITE_API_BASE`). Production bundle: `npm run build` → `dist/`.
 
 ---
 

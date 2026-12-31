@@ -81,9 +81,11 @@ flowchart LR
 - **Async Background Queue:** `ThreadPoolExecutor` job manager (`POST /api/scans/<id>/enqueue` returning `202`, `GET /api/jobs/<job_id>`, `GET /api/jobs`) with live polling and *Analyze All Pending* in the queue view.
 - **Deployment Stack:** `wsgi.py` entry point (single worker, threaded for shared GPU VRAM), PostgreSQL/SQLite support via `DATABASE_URL`, Alembic migration scaffold (`alembic.ini`, `migrations/`), local/S3 storage adapter (`storage.py`), multi-stage Dockerfiles, Nginx reverse proxy, and Compose configs with optional NVIDIA GPU overlay.
 
-### ML Tooling (Ready for VinDr-CXR Annotations)
+### ML Tooling & Pluggable Backbones (Ready for VinDr-CXR Annotations)
 - **Weighted Boxes Fusion (WBF):** `flask-backend/train_detector.py` merges duplicate multi-radiologist annotations (`--wbf-iou`, default `0.45`; `--no-wbf` to disable) and prepares YOLO/RT-DETR datasets.
 - **Threshold Calibration:** `flask-backend/evaluate.py` includes pure-NumPy Youden's $J$ ROC threshold calibration (`--calibrate-out`) alongside AUROC, precision/recall/F1, latency, Pointing Game, and mIoU computation.
+- **Optional Supervised Detector Hook:** `flask-backend/test.py` auto-loads an Ultralytics RT-DETR/YOLOv11 checkpoint when `SUPERVISED_DETECTOR_PATH` is set (fusing supervised boxes with thorax-masked Grad-CAM++ heatmaps, falling back cleanly to Grad-CAM++ when absent).
+- **Optional Vision Transformer Hook:** `flask-backend/test.py` and `TestLab.jsx` expose an optional `vit` mode powered by `timm` (`VIT_MODEL_NAME`, `VIT_CHECKPOINT_PATH`, `VIT_RESOLUTION`, `VIT_LABELS`) with token-to-spatial Grad-CAM++ reshaping for future CNN vs ViT/Swin comparison.
 
 ---
 
@@ -205,8 +207,8 @@ flask-backend\venv\Scripts\python.exe flask-backend/train_detector.py `
 
 ## Roadmap Status
 
-- **Completed:** Phase 1 (Hygiene, Auth & CI) · Phase 2 (Quality Gate, Per-Pathology Grad-CAM++, PSPNet Masking, DICOM) · Phase 3 (Sign-Off PDF, Radiology Viewer, Longitudinal Compare, Batch Upload) · Phase 4 (Vite 8 Migration, Responsive UI & Vitest) · Phase 5 (RBAC, Rate Limiting, Async Queue, Docker/PostgreSQL/WSGI) · Phase 6.1 (WBF & Youden's J Calibration) · Phase 7.1 (README, Demo Composite & Anonymized Sample Report).
-- **Pending VinDr-CXR CSV annotations:** Phase 6.2 (real CNN vs Ensemble benchmark table) · Phase 6.3 (supervised RT-DETR/YOLOv11 training & integration) · Phase 6.4 (optional Vision Transformer CXR comparison).
+- **Completed (code & scaffolding on `main`):** Phase 1 (Hygiene, Auth & CI) · Phase 2 (Quality Gate, Per-Pathology Grad-CAM++, PSPNet Masking, DICOM) · Phase 3 (Sign-Off PDF, Radiology Viewer, Longitudinal Compare, Batch Upload) · Phase 4 (Vite 8 Migration, Responsive UI & Vitest) · Phase 5 (RBAC, Rate Limiting, Async Queue, Docker/PostgreSQL/WSGI) · Phase 6.1 (WBF & Youden's J Calibration) · Phase 6.3 & 6.4 inference scaffolding (optional RT-DETR/YOLOv11 & ViT/Swin hooks + Test Lab selector) · Phase 7.1 (README, Demo Composite & Anonymized Sample Report).
+- **Pending VinDr-CXR CSV annotations (`image_labels_test.csv`, `annotations_test.csv`, `train.csv`):** Phase 6.2 (real CNN vs Ensemble benchmark table) · training the Phase 6.3 supervised RT-DETR/YOLOv11 checkpoint · evaluating a fine-tuned Phase 6.4 ViT/Swin checkpoint.
 
 ---
 

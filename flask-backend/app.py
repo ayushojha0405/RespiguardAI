@@ -9,9 +9,11 @@ import zipfile
 
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, text
-from werkzeug.security import check_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 import jwt
 
@@ -63,6 +65,13 @@ MAX_BATCH_FILES = 50
 MAX_BATCH_TOTAL_BYTES = 150 * 1024 * 1024
 
 db = SQLAlchemy(app)
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    default_limits=[],
+    storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
+)
+VALID_ROLES = {"admin", "doctor", "lab_tech"}
 
 
 # --- Database Models ---
@@ -71,6 +80,7 @@ class User(db.Model):
     username = db.Column(db.String(80), unique=True, nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     role = db.Column(db.String(20), default="doctor")
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
     full_name = db.Column(db.String(120), nullable=True)
     email = db.Column(db.String(120), nullable=True)
     phone = db.Column(db.String(40), nullable=True)
@@ -132,6 +142,7 @@ def ensure_schema():
 
     migrations = {
         "user": [
+            ("is_active", "BOOLEAN DEFAULT 1"),
             ("full_name", "VARCHAR(120)"),
             ("email", "VARCHAR(120)"),
             ("phone", "VARCHAR(40)"),
@@ -422,8 +433,10 @@ def _cleanup_old_test_artifacts(upload_dir=None, max_age_hours=24, max_sets=20):
 def _serialize_profile(user):
     scans_handled = ScanHistory.query.filter_by(doctor_id=user.id).count()
     return {
+        "id": user.id,
         "username": user.username,
         "role": user.role,
+        "isActive": True if user.is_active is None else bool(user.is_active),
         "fullname": user.full_name or f"Dr. {user.username}",
         "email": user.email or "",
         "phone": user.phone or "",
@@ -468,12 +481,35 @@ def token_required(f):
             current_user = User.query.filter_by(username=data["username"]).first()
             if not current_user:
                 return jsonify({"error": "User not found!"}), 401
+            if current_user.is_active is False:
+                return jsonify({"error": "Account has been disabled. Contact an administrator."}), 403
         except Exception:
             return jsonify({"error": "Token is invalid or expired!"}), 401
 
         return f(current_user, *args, **kwargs)
 
     return decorated
+
+
+def role_required(*allowed_roles):
+    """Enforce role-based access control (must be stacked below @token_required)."""
+    def decorator(f):
+        @wraps(f)
+        def wrapper(current_user, *args, **kwargs):
+            if current_user.role not in allowed_roles:
+                return (
+                    jsonify(
+                        {
+                            "error": f"Insufficient permissions. Required role: {', '.join(allowed_roles)}."
+                        }
+                    ),
+                    403,
+                )
+            return f(current_user, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 # --- API Routes ---
@@ -483,6 +519,7 @@ def health():
 
 
 @app.route("/api/login", methods=["POST"])
+@limiter.limit(lambda: os.environ.get("LOGIN_RATE_LIMIT", "10 per minute"))
 def login():
     try:
         data = request.get_json(silent=True) or {}
@@ -491,6 +528,8 @@ def login():
 
         user = User.query.filter_by(username=username).first()
         if user and check_password_hash(user.password_hash, password):
+            if user.is_active is False:
+                return jsonify({"error": "Account has been disabled. Contact an administrator."}), 403
             token = jwt.encode(
                 {
                     "username": user.username,
@@ -987,6 +1026,7 @@ VALID_REVIEW_STATUSES = {"pending", "confirmed", "false_positive", "follow_up"}
 
 @app.route("/api/scans/<int:scan_id>/review", methods=["PATCH"])
 @token_required
+@role_required("admin", "doctor")
 def review_scan(current_user, scan_id):
     try:
         scan = db.session.get(ScanHistory, scan_id)
@@ -1116,6 +1156,7 @@ def get_pathology_artifact(current_user, scan_id, slug, kind):
 
 @app.route("/api/scans/<int:scan_id>", methods=["DELETE"])
 @token_required
+@role_required("admin", "doctor")
 def delete_scan(current_user, scan_id):
     try:
         scan = db.session.get(ScanHistory, scan_id)
@@ -1291,6 +1332,106 @@ def update_profile(current_user):
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/change-password", methods=["POST"])
+@token_required
+def change_password(current_user):
+    try:
+        data = request.get_json(silent=True) or {}
+        current_pw = data.get("currentPassword") or ""
+        new_pw = data.get("newPassword") or ""
+        if not current_pw or not check_password_hash(current_user.password_hash, current_pw):
+            return jsonify({"error": "Current password is incorrect."}), 400
+        if len(new_pw) < 8:
+            return jsonify({"error": "New password must be at least 8 characters long."}), 400
+        current_user.password_hash = generate_password_hash(new_pw, method="pbkdf2:sha256")
+        db.session.commit()
+        return jsonify({"message": "Password updated successfully."}), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/admin/users", methods=["GET"])
+@token_required
+@role_required("admin")
+def admin_list_users(current_user):
+    users = User.query.order_by(User.id.asc()).all()
+    return jsonify([_serialize_profile(u) for u in users]), 200
+
+
+@app.route("/api/admin/users", methods=["POST"])
+@token_required
+@role_required("admin")
+def admin_create_user(current_user):
+    try:
+        data = request.get_json(silent=True) or {}
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        role = (data.get("role") or "doctor").strip().lower()
+        fullname = (data.get("fullname") or "").strip() or None
+        email = (data.get("email") or "").strip() or None
+
+        if not username or len(username) < 3:
+            return jsonify({"error": "Username must be at least 3 characters."}), 400
+        if len(password) < 8:
+            return jsonify({"error": "Password must be at least 8 characters."}), 400
+        if role not in VALID_ROLES:
+            return jsonify({"error": f"Invalid role. Allowed: {', '.join(sorted(VALID_ROLES))}."}), 400
+        if User.query.filter_by(username=username).first():
+            return jsonify({"error": "Username already exists."}), 409
+
+        user = User(
+            username=username,
+            password_hash=generate_password_hash(password, method="pbkdf2:sha256"),
+            role=role,
+            is_active=True,
+            full_name=fullname,
+            email=email,
+        )
+        db.session.add(user)
+        db.session.commit()
+        return jsonify(_serialize_profile(user)), 201
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/admin/users/<int:user_id>", methods=["PATCH"])
+@token_required
+@role_required("admin")
+def admin_update_user(current_user, user_id):
+    try:
+        user = db.session.get(User, user_id)
+        if not user:
+            return jsonify({"error": "User not found."}), 404
+        data = request.get_json(silent=True) or {}
+
+        if "role" in data:
+            role = str(data["role"] or "").strip().lower()
+            if role not in VALID_ROLES:
+                return jsonify({"error": f"Invalid role. Allowed: {', '.join(sorted(VALID_ROLES))}."}), 400
+            if user.id == current_user.id and role != "admin":
+                return jsonify({"error": "You cannot remove your own admin role."}), 400
+            user.role = role
+
+        if "isActive" in data:
+            active = bool(data["isActive"])
+            if user.id == current_user.id and not active:
+                return jsonify({"error": "You cannot disable your own account."}), 400
+            user.is_active = active
+
+        db.session.commit()
+        return jsonify(_serialize_profile(user)), 200
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.errorhandler(429)
+def rate_limited(_err):
+    return jsonify({"error": "Too many requests. Please wait a minute and try again."}), 429
 
 
 @app.errorhandler(413)

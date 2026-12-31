@@ -32,7 +32,7 @@ describe("RespiguardAI frontend smoke tests", () => {
   test("redirects unauthenticated users from protected route to login", () => {
     window.history.pushState({}, "", "/dashboard");
     render(<App />);
-    expect(screen.getByText(/Doctor Login/i)).toBeInTheDocument();
+    expect(screen.getByText(/Staff Login/i)).toBeInTheDocument();
   });
 
   test("XRayViewer supports zoom, invert, and reset controls", () => {

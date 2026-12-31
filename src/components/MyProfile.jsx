@@ -24,6 +24,8 @@ const MyProfile = () => {
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState(null);
+  const [pwForm, setPwForm] = useState({ currentPassword: "", newPassword: "", confirmPassword: "" });
+  const [savingPw, setSavingPw] = useState(false);
 
   useEffect(() => {
     apiFetch("/api/profile")
@@ -62,6 +64,37 @@ const MyProfile = () => {
       addToast(err.message, "error");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    if (pwForm.newPassword.length < 8) {
+      addToast("New password must be at least 8 characters.", "error");
+      return;
+    }
+    if (pwForm.newPassword !== pwForm.confirmPassword) {
+      addToast("New passwords do not match.", "error");
+      return;
+    }
+    setSavingPw(true);
+    try {
+      const res = await apiFetch("/api/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPassword: pwForm.currentPassword,
+          newPassword: pwForm.newPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to update password.");
+      setPwForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
+      addToast("Password updated successfully.", "success");
+    } catch (err) {
+      addToast(err.message, "error");
+    } finally {
+      setSavingPw(false);
     }
   };
 
@@ -210,6 +243,41 @@ const MyProfile = () => {
                 )}
               </div>
             </div>
+          </div>
+
+          <div className="profile-id-card" style={{ marginTop: "24px", padding: "24px" }}>
+            <h3 style={{ marginTop: 0, color: "#105c70" }}>Change Password</h3>
+            <form onSubmit={handleChangePassword} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px", alignItems: "end" }}>
+              <input
+                type="password"
+                placeholder="Current password"
+                value={pwForm.currentPassword}
+                onChange={(e) => setPwForm({ ...pwForm, currentPassword: e.target.value })}
+                required
+                style={{ padding: "10px 12px", borderRadius: "6px", border: "1px solid #cbd5e1" }}
+              />
+              <input
+                type="password"
+                placeholder="New password (min 8 chars)"
+                value={pwForm.newPassword}
+                onChange={(e) => setPwForm({ ...pwForm, newPassword: e.target.value })}
+                minLength={8}
+                required
+                style={{ padding: "10px 12px", borderRadius: "6px", border: "1px solid #cbd5e1" }}
+              />
+              <input
+                type="password"
+                placeholder="Confirm new password"
+                value={pwForm.confirmPassword}
+                onChange={(e) => setPwForm({ ...pwForm, confirmPassword: e.target.value })}
+                minLength={8}
+                required
+                style={{ padding: "10px 12px", borderRadius: "6px", border: "1px solid #cbd5e1" }}
+              />
+              <button type="submit" className="edit-profile-btn" disabled={savingPw}>
+                {savingPw ? "Updating..." : "Update Password"}
+              </button>
+            </form>
           </div>
         </div>
       </div>

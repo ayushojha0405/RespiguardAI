@@ -26,6 +26,7 @@ export const clearSession = () => {
   localStorage.removeItem("token");
   localStorage.removeItem("doctorUsername");
   localStorage.removeItem("doctorFullName");
+  localStorage.removeItem("userRole");
   localStorage.removeItem("finalReport");
   localStorage.removeItem("finalReportPdfUrl");
   localStorage.removeItem("finalReportTimestamp");

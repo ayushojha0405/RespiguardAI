@@ -15,6 +15,7 @@ const Sidebar = () => {
   };
 
   const closeDrawer = () => setOpen(false);
+  const isAdmin = localStorage.getItem("userRole") === "admin";
 
   return (
     <>
@@ -42,6 +43,7 @@ const Sidebar = () => {
           <NavLink to="/testlab" onClick={closeDrawer}>Test Lab</NavLink>
           <NavLink to="/helpdocs" onClick={closeDrawer}>Help & Docs</NavLink>
           <NavLink to="/feedback" onClick={closeDrawer}>Feedback</NavLink>
+          {isAdmin && <NavLink to="/admin/users" onClick={closeDrawer}>Users (Admin)</NavLink>}
         </nav>
         <div className="bottom-links">
           <NavLink to="/myprofile" onClick={closeDrawer}>My Profile</NavLink>

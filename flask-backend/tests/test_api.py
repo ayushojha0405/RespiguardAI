@@ -15,6 +15,7 @@ TMP_DIR = tempfile.mkdtemp(prefix="respiguard_test_")
 os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(TMP_DIR, "test.db")
 os.environ["RESPIGUARD_SECRET_KEY"] = "unit-test-secret-key-at-least-32-bytes-long"
 os.environ["RESPIGUARD_SKIP_WARMUP"] = "true"
+os.environ["LOGIN_RATE_LIMIT"] = "50 per minute"
 
 BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, BACKEND_DIR)
@@ -403,6 +404,82 @@ class RespiGuardApiTests(unittest.TestCase):
 
         for item in mf_json["queued"] + zr_json["queued"]:
             self.assertEqual(self.client.delete(f"/api/scans/{item['scanId']}", headers=self.headers).status_code, 200)
+
+    def test_rbac_admin_password_and_rate_limit(self):
+        # Create an admin and a lab_tech user
+        with backend.app.app_context():
+            for uname, role in [("admin_u", "admin"), ("lab_u", "lab_tech")]:
+                if not backend.User.query.filter_by(username=uname).first():
+                    backend.db.session.add(
+                        backend.User(
+                            username=uname,
+                            password_hash=generate_password_hash("InitPass123!", method="pbkdf2:sha256"),
+                            role=role,
+                            is_active=True,
+                        )
+                    )
+            backend.db.session.commit()
+
+        admin_tok = self.client.post("/api/login", json={"username": "admin_u", "password": "InitPass123!"}).get_json()["token"]
+        lab_tok = self.client.post("/api/login", json={"username": "lab_u", "password": "InitPass123!"}).get_json()["token"]
+        admin_h = {"Authorization": f"Bearer {admin_tok}"}
+        lab_h = {"Authorization": f"Bearer {lab_tok}"}
+
+        # RBAC: doctor & lab_tech blocked from admin user endpoints
+        self.assertEqual(self.client.get("/api/admin/users", headers=self.headers).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/users", headers=lab_h).status_code, 403)
+
+        # RBAC: lab_tech blocked from signing off or deleting scans
+        sub = self.client.post(
+            "/api/submit-scan",
+            headers=lab_h,
+            data={"patientId": "8888", "patientName": "RBAC Check", "scanFile": (io.BytesIO(b"\xff\xd8\xff"), "r.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(sub.status_code, 200)
+        sid = sub.get_json()["scanId"]
+        self.assertEqual(self.client.delete(f"/api/scans/{sid}", headers=lab_h).status_code, 403)
+        self.assertEqual(self.client.patch(f"/api/scans/{sid}/review", headers=lab_h, json={"status": "confirmed"}).status_code, 403)
+        self.assertEqual(self.client.delete(f"/api/scans/{sid}", headers=admin_h).status_code, 200)
+
+        # Admin can list, create, disable a user (blocking login + existing token)
+        users_res = self.client.get("/api/admin/users", headers=admin_h)
+        self.assertEqual(users_res.status_code, 200)
+        me_admin = next(u for u in users_res.get_json() if u["username"] == "admin_u")
+        self.assertEqual(self.client.patch(f"/api/admin/users/{me_admin['id']}", headers=admin_h, json={"isActive": False}).status_code, 400)
+
+        created = self.client.post(
+            "/api/admin/users",
+            headers=admin_h,
+            json={"username": "temp_doc", "password": "TempPassword9!", "role": "doctor"},
+        )
+        self.assertEqual(created.status_code, 201)
+        temp_id = created.get_json()["id"]
+        temp_tok = self.client.post("/api/login", json={"username": "temp_doc", "password": "TempPassword9!"}).get_json()["token"]
+        self.assertEqual(self.client.patch(f"/api/admin/users/{temp_id}", headers=admin_h, json={"isActive": False}).status_code, 200)
+        self.assertEqual(self.client.post("/api/login", json={"username": "temp_doc", "password": "TempPassword9!"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/profile", headers={"Authorization": f"Bearer {temp_tok}"}).status_code, 403)
+
+        # Password change flow
+        bad_pw = self.client.post("/api/change-password", headers=lab_h, json={"currentPassword": "wrong", "newPassword": "NewPassword9!"})
+        self.assertEqual(bad_pw.status_code, 400)
+        ok_pw = self.client.post("/api/change-password", headers=lab_h, json={"currentPassword": "InitPass123!", "newPassword": "NewPassword9!"})
+        self.assertEqual(ok_pw.status_code, 200)
+        self.assertEqual(self.client.post("/api/login", json={"username": "lab_u", "password": "NewPassword9!"}).status_code, 200)
+
+        # Server-side login rate limiting returns 429 once limit exceeded
+        prev_limit = os.environ["LOGIN_RATE_LIMIT"]
+        os.environ["LOGIN_RATE_LIMIT"] = "2 per minute"
+        backend.limiter.reset()
+        try:
+            codes = [
+                self.client.post("/api/login", json={"username": "nobody", "password": "bad"}).status_code
+                for _ in range(4)
+            ]
+            self.assertIn(429, codes)
+        finally:
+            os.environ["LOGIN_RATE_LIMIT"] = prev_limit
+            backend.limiter.reset()
 
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))

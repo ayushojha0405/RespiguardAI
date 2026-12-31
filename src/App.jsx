@@ -12,6 +12,7 @@ import Check from "./components/Check";
 import FinalReport from "./components/FinalReport";
 import MyProfile from "./components/MyProfile";
 import Analytics from "./components/Analytics";
+import AdminUsers from "./components/AdminUsers";
 import CompareScans from "./components/CompareScans";
 import Feedback from "./components/Feedback";
 import { ToastProvider } from "./context/ToastContext";
@@ -42,6 +43,7 @@ function App() {
           <Route path="/final-report" element={<ProtectedRoute><FinalReport /></ProtectedRoute>} />
           <Route path="/compare" element={<ProtectedRoute><CompareScans /></ProtectedRoute>} />
           <Route path="/myprofile" element={<ProtectedRoute><MyProfile /></ProtectedRoute>} />
+          <Route path="/admin/users" element={<ProtectedRoute><AdminUsers /></ProtectedRoute>} />
           <Route path="/analytics" element={<ProtectedRoute><Analytics /></ProtectedRoute>} />
           <Route path="/feedback" element={<ProtectedRoute><Feedback /></ProtectedRoute>} />
         </Routes>

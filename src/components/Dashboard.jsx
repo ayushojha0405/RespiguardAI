@@ -18,6 +18,7 @@ import { apiFetch } from "../config";
 import { useDoctorName } from "../hooks/useDoctorName";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
+import { SkeletonCard } from "./Skeleton";
 import "./../styles/Dashboard.css";
 
 const COLORS = ["#1ca6c9", "#36bfe3", "#105c70"];
@@ -26,6 +27,7 @@ const Dashboard = () => {
   const doctorUsername = useDoctorName();
 
   const [analytics, setAnalytics] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   useEffect(() => {
@@ -35,7 +37,8 @@ const Dashboard = () => {
         return res.json();
       })
       .then(setAnalytics)
-      .catch((err) => setError(err.message));
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
   }, []);
 
   const summary = analytics?.summary || {};
@@ -61,22 +64,33 @@ const Dashboard = () => {
           )}
 
           <div className="summary-cards">
-            <div className="card">
-              <h3>Total Patients</h3>
-              <p>{summary.totalPatients ?? "—"}</p>
-            </div>
-            <div className="card">
-              <h3>Completed Scans</h3>
-              <p>{summary.completedScans ?? "—"}</p>
-            </div>
-            <div className="card">
-              <h3>Pending Queue</h3>
-              <p>{summary.pendingScans ?? "—"}</p>
-            </div>
-            <div className="card">
-              <h3>Avg Inference</h3>
-              <p>{summary.avgInferenceMs != null ? `${summary.avgInferenceMs} ms` : "—"}</p>
-            </div>
+            {loading ? (
+              <>
+                <div style={{ flex: 1, minWidth: 160 }}><SkeletonCard lines={1} /></div>
+                <div style={{ flex: 1, minWidth: 160 }}><SkeletonCard lines={1} /></div>
+                <div style={{ flex: 1, minWidth: 160 }}><SkeletonCard lines={1} /></div>
+                <div style={{ flex: 1, minWidth: 160 }}><SkeletonCard lines={1} /></div>
+              </>
+            ) : (
+              <>
+                <div className="card">
+                  <h3>Total Patients</h3>
+                  <p>{summary.totalPatients ?? "—"}</p>
+                </div>
+                <div className="card">
+                  <h3>Completed Scans</h3>
+                  <p>{summary.completedScans ?? "—"}</p>
+                </div>
+                <div className="card">
+                  <h3>Pending Queue</h3>
+                  <p>{summary.pendingScans ?? "—"}</p>
+                </div>
+                <div className="card">
+                  <h3>Avg Inference</h3>
+                  <p>{summary.avgInferenceMs != null ? `${summary.avgInferenceMs} ms` : "—"}</p>
+                </div>
+              </>
+            )}
           </div>
 
           <div className="charts-section">

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiFetch, fetchBlobUrl } from "../config";
+import { useToast } from "../context/ToastContext";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/History.css";
 
 const History = () => {
+  const { addToast } = useToast();
   const [reports, setReports] = useState([]);
   const [query, setQuery] = useState("");
   const [modelFilter, setModelFilter] = useState("all");
@@ -80,8 +82,10 @@ const History = () => {
       });
       if (res.ok) {
         setReports((prev) => prev.filter((r) => r.id !== scanId));
+        addToast(`Scan #${scanId} deleted.`, "success");
       } else {
         setError("Failed to delete scan record.");
+        addToast("Failed to delete scan.", "error");
       }
     } catch (err) {
       setError("Error deleting scan: " + err.message);

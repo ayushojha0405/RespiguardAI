@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiFetch, fetchBlobUrl } from "../config";
+import { useToast } from "../context/ToastContext";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "./../styles/Check.css";
@@ -32,6 +33,7 @@ const ScanPreview = ({ scanId }) => {
 };
 
 const Check = () => {
+  const { addToast } = useToast();
   const [reports, setReports] = useState([]);
   const [modelMode, setModelMode] = useState("ensemble");
   const [runningId, setRunningId] = useState(null);
@@ -67,8 +69,10 @@ const Check = () => {
         return;
       }
       setReports((prev) => prev.filter((r) => r.id !== scanId));
+      addToast(`Scan #${scanId} deleted.`, "success");
     } catch (err) {
       setError("Failed to delete scan: " + err.message);
+      addToast("Failed to delete scan.", "error");
     }
   };
 

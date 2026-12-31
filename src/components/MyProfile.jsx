@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { apiFetch, setCachedDoctorName } from "../config";
+import { useToast } from "../context/ToastContext";
 import Footer from "./Footer";
 import Sidebar from "./Sidebar";
 import "../styles/MyProfile.css";
@@ -17,6 +18,7 @@ const EDIT_FIELDS = [
 ];
 
 const MyProfile = () => {
+  const { addToast } = useToast();
   const [profile, setProfile] = useState(null);
   const [draft, setDraft] = useState({});
   const [editing, setEditing] = useState(false);
@@ -54,8 +56,10 @@ const MyProfile = () => {
       setCachedDoctorName(data.fullname);
       setEditing(false);
       setStatus({ type: "success", message: "Profile updated successfully." });
+      addToast("Profile saved.", "success");
     } catch (err) {
       setStatus({ type: "error", message: err.message });
+      addToast(err.message, "error");
     } finally {
       setSaving(false);
     }

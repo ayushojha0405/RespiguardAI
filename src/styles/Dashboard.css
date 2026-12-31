@@ -83,8 +83,32 @@
 
 .charts-section {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(450px, 1fr));
-  gap: 32px;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 24px;
+}
+
+@media (max-width: 860px) {
+  .dashboard-content {
+    padding: 64px 16px 24px 16px;
+  }
+
+  .dashboard-content h1 {
+    font-size: 22px;
+  }
+
+  .summary-cards {
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+
+  .card {
+    min-width: 140px;
+    padding: 16px;
+  }
+
+  .card p {
+    font-size: 28px;
+  }
 }
 
 .chart-card {

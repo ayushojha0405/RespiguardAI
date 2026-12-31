@@ -481,6 +481,41 @@ class RespiGuardApiTests(unittest.TestCase):
             os.environ["LOGIN_RATE_LIMIT"] = prev_limit
             backend.limiter.reset()
 
+    def test_async_job_enqueue_and_poll(self):
+        self.assertEqual(self.client.get("/api/jobs/nonexistent", headers=self.headers).status_code, 404)
+        sub = self.client.post(
+            "/api/submit-scan",
+            headers=self.headers,
+            data={"patientId": "9101", "patientName": "Async Patient", "scanFile": (io.BytesIO(b"\xff\xd8\xff"), "async.jpg")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(sub.status_code, 200)
+        sid = sub.get_json()["scanId"]
+
+        enq = self.client.post(
+            f"/api/scans/{sid}/enqueue",
+            headers=self.headers,
+            json={"modelMode": "ensemble"},
+        )
+        self.assertEqual(enq.status_code, 202)
+        job_id = enq.get_json()["jobId"]
+
+        final_state = None
+        for _ in range(50):
+            poll = self.client.get(f"/api/jobs/{job_id}", headers=self.headers).get_json()
+            if poll["status"] in ("completed", "failed"):
+                final_state = poll
+                break
+            time.sleep(0.05)
+
+        self.assertIsNotNone(final_state)
+        self.assertEqual(final_state["status"], "completed")
+        self.assertEqual(final_state["result"]["primaryDiagnosis"], "Cardiomegaly")
+        self.assertNotIn("annotatedImage", final_state["result"])
+        jobs_list = self.client.get("/api/jobs", headers=self.headers).get_json()
+        self.assertTrue(any(j["jobId"] == job_id for j in jobs_list))
+        self.assertEqual(self.client.delete(f"/api/scans/{sid}", headers=self.headers).status_code, 200)
+
     def test_path_traversal_guard(self):
         self.assertIsNone(backend._resolve_upload_path("../../etc/passwd"))
         self.assertIsNone(backend._resolve_upload_path("C:/Windows/System32/cmd.exe"))

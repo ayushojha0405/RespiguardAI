@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { apiFetch, fetchBlobUrl } from "../config";
 import { useToast } from "../context/ToastContext";
@@ -32,20 +32,28 @@ const ScanPreview = ({ scanId }) => {
   return <img src={src} alt="Scan Preview" style={{ width: "160px", borderRadius: "8px", marginTop: "10px" }} />;
 };
 
+const STATUS_BADGE = {
+  queued: { label: "Queued", bg: "#e0f2fe", color: "#0369a1" },
+  running: { label: "Running on GPU...", bg: "#fef3c7", color: "#92400e" },
+  completed: { label: "Complete", bg: "#dcfce7", color: "#166534" },
+  failed: { label: "Failed", bg: "#fee2e2", color: "#991b1b" },
+};
+
 const Check = () => {
   const { addToast } = useToast();
   const [reports, setReports] = useState([]);
   const [modelMode, setModelMode] = useState("ensemble");
-  const [runningId, setRunningId] = useState(null);
+  const [jobStates, setJobStates] = useState({}); // { [scanId]: { jobId, status, error } }
   const [error, setError] = useState(null);
   const navigate = useNavigate();
+  const timersRef = useRef({});
+  const isMountedRef = useRef(true);
 
   const fetchPendingScans = async () => {
     try {
       const response = await apiFetch("/api/pending-scans");
       if (response.ok) {
-        const data = await response.json();
-        setReports(data);
+        setReports(await response.json());
       }
     } catch (err) {
       console.error("Failed to fetch pending scans", err);
@@ -54,7 +62,13 @@ const Check = () => {
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
+    const timers = timersRef.current;
     fetchPendingScans();
+    return () => {
+      isMountedRef.current = false;
+      Object.values(timers).forEach((t) => clearInterval(t));
+    };
   }, []);
 
   const handleDelete = async (scanId) => {
@@ -76,34 +90,82 @@ const Check = () => {
     }
   };
 
-  const handleTest = async (report) => {
-    setRunningId(report.id);
+  const enqueueOne = async (report, autoNavigate = true) => {
     setError(null);
     try {
-      const response = await apiFetch("/run-test", {
+      const res = await apiFetch(`/api/scans/${report.id}/enqueue`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scanId: report.id, modelMode }),
+        body: JSON.stringify({ modelMode }),
       });
-
-      const result = await response.json();
-      if (!response.ok || result.error) {
-        setError(result.error || "Inference failed.");
+      const job = await res.json();
+      if (!res.ok) {
+        setError(job.error || "Could not enqueue scan.");
+        addToast(job.error || "Failed to queue scan.", "error");
         return;
       }
 
-      localStorage.setItem("finalReportScanId", String(result.scanId));
-      localStorage.setItem("finalReport", result.output || "");
-      localStorage.setItem("finalReportPdfUrl", result.pdfUrl || "");
-      localStorage.setItem("finalReportTimestamp", result.timestamp || "");
-      localStorage.setItem("finalReportPatientId", String(report.patientId));
-      navigate(`/final-report?scanId=${result.scanId}`);
+      setJobStates((prev) => ({
+        ...prev,
+        [report.id]: { jobId: job.jobId, status: job.status },
+      }));
+
+      if (timersRef.current[report.id]) clearInterval(timersRef.current[report.id]);
+      timersRef.current[report.id] = setInterval(async () => {
+        try {
+          const poll = await apiFetch(`/api/jobs/${job.jobId}`);
+          if (!poll.ok) return;
+          const statusData = await poll.json();
+          if (!isMountedRef.current) return;
+
+          setJobStates((prev) => ({
+            ...prev,
+            [report.id]: {
+              jobId: statusData.jobId,
+              status: statusData.status,
+              error: statusData.error,
+            },
+          }));
+
+          if (statusData.status === "completed") {
+            clearInterval(timersRef.current[report.id]);
+            delete timersRef.current[report.id];
+            addToast(`Scan #${report.id} analyzed (${statusData.result?.primaryDiagnosis || "done"}).`, "success");
+            setReports((prev) => prev.filter((r) => r.id !== report.id));
+            if (autoNavigate) {
+              localStorage.setItem("finalReportScanId", String(report.id));
+              navigate(`/final-report?scanId=${report.id}`);
+            }
+          } else if (statusData.status === "failed") {
+            clearInterval(timersRef.current[report.id]);
+            delete timersRef.current[report.id];
+            setError(statusData.error || `Scan #${report.id} failed.`);
+            addToast(`Scan #${report.id} failed.`, "error");
+          }
+        } catch {
+          // transient poll failure; retry on next interval
+        }
+      }, 650);
     } catch (err) {
       setError("Failed to connect to backend: " + err.message);
-    } finally {
-      setRunningId(null);
     }
   };
+
+  const handleAnalyzeAll = async () => {
+    const idleScans = reports.filter((r) => {
+      const st = jobStates[r.id]?.status;
+      return st !== "queued" && st !== "running";
+    });
+    if (idleScans.length === 0) return;
+    addToast(`Enqueuing ${idleScans.length} scan(s) for background analysis...`, "info");
+    for (const report of idleScans) {
+      await enqueueOne(report, false);
+    }
+  };
+
+  const anyActive = Object.values(jobStates).some(
+    (j) => j.status === "queued" || j.status === "running"
+  );
 
   return (
     <div className="dashboard-container">
@@ -123,7 +185,6 @@ const Check = () => {
               id="queue-model-select"
               value={modelMode}
               onChange={(e) => setModelMode(e.target.value)}
-              disabled={runningId !== null}
               style={{
                 padding: "8px 12px",
                 borderRadius: "8px",
@@ -135,6 +196,17 @@ const Check = () => {
               <option value="resnet50">ResNet-50 (512x512, high-res)</option>
               <option value="densenet121">DenseNet-121 (224x224, baseline)</option>
             </select>
+            {reports.length > 1 && (
+              <button
+                type="button"
+                className="test-btn"
+                onClick={handleAnalyzeAll}
+                disabled={anyActive}
+                style={{ marginLeft: 0, backgroundColor: "#0f766e" }}
+              >
+                Analyze All Pending ({reports.length})
+              </button>
+            )}
           </div>
 
           {error && (
@@ -146,38 +218,60 @@ const Check = () => {
           {reports.length === 0 ? (
             <p>No pending scans in queue. Upload a scan in Report Scan.</p>
           ) : (
-            reports.map((report) => (
-              <div key={report.id} className="report-card">
-                <div style={{ display: "flex", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
-                  <div>
-                    <p><strong>Scan #:</strong> {report.id} &nbsp;|&nbsp; <strong>Patient ID:</strong> {report.patientId}</p>
-                    <p><strong>Name:</strong> {report.patientName}</p>
-                    <p><strong>Age / Gender:</strong> {report.age ?? "N/A"} / {report.gender}</p>
-                    <p><strong>Exam Date:</strong> {report.examDate}</p>
-                    <p><strong>Doctor:</strong> {report.doctorName}</p>
-                    <p><strong>File:</strong> {report.scanFile}</p>
+            reports.map((report) => {
+              const job = jobStates[report.id];
+              const isBusy = job?.status === "queued" || job?.status === "running";
+              const badge = job ? STATUS_BADGE[job.status] : null;
+              return (
+                <div key={report.id} className="report-card">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
+                    <div>
+                      <p>
+                        <strong>Scan #:</strong> {report.id} &nbsp;|&nbsp; <strong>Patient ID:</strong> {report.patientId}{" "}
+                        {badge && (
+                          <span
+                            style={{
+                              marginLeft: "8px",
+                              padding: "2px 9px",
+                              borderRadius: "999px",
+                              fontSize: "0.76rem",
+                              fontWeight: 600,
+                              background: badge.bg,
+                              color: badge.color,
+                            }}
+                          >
+                            {badge.label}
+                          </span>
+                        )}
+                      </p>
+                      <p><strong>Name:</strong> {report.patientName}</p>
+                      <p><strong>Age / Gender:</strong> {report.age ?? "N/A"} / {report.gender}</p>
+                      <p><strong>Exam Date:</strong> {report.examDate}</p>
+                      <p><strong>Doctor:</strong> {report.doctorName}</p>
+                      <p><strong>File:</strong> {report.scanFile}</p>
+                    </div>
+                    <ScanPreview scanId={report.id} />
                   </div>
-                  <ScanPreview scanId={report.id} />
-                </div>
 
-                <div style={{ marginTop: "12px" }}>
-                  <button
-                    className="delete-btn"
-                    onClick={() => handleDelete(report.id)}
-                    disabled={runningId !== null}
-                  >
-                    Delete Report
-                  </button>
-                  <button
-                    className="test-btn"
-                    onClick={() => handleTest(report)}
-                    disabled={runningId !== null}
-                  >
-                    {runningId === report.id ? "Running Grad-CAM++ Analysis..." : "Start Testing"}
-                  </button>
+                  <div style={{ marginTop: "12px" }}>
+                    <button
+                      className="delete-btn"
+                      onClick={() => handleDelete(report.id)}
+                      disabled={isBusy}
+                    >
+                      Delete Report
+                    </button>
+                    <button
+                      className="test-btn"
+                      onClick={() => enqueueOne(report, true)}
+                      disabled={isBusy}
+                    >
+                      {isBusy ? badge?.label || "Processing..." : "Start Testing"}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

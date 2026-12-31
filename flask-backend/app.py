@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 import base64
 import json
 import os
 import random
+import threading
 import uuid
 import zipfile
 
@@ -72,6 +74,12 @@ limiter = Limiter(
     storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
 )
 VALID_ROLES = {"admin", "doctor", "lab_tech"}
+
+# --- Async Inference Job Queue ---
+_JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="respiguard-job")
+_JOBS_LOCK = threading.Lock()
+_JOBS = {}
+_MAX_JOBS = 200
 
 
 # --- Database Models ---
@@ -871,6 +879,141 @@ def submit_batch(current_user):
         return jsonify({"error": str(e)}), 500
 
 
+def _execute_scan_inference(scan_id, model_mode, acting_username):
+    """Run AI inference + persist artifacts for one scan (shared by sync & async routes)."""
+    scan = db.session.get(ScanHistory, int(scan_id))
+    if not scan:
+        return None, ("Scan not found", 404)
+
+    abs_image_path = _resolve_upload_path(scan.image_path)
+    if not abs_image_path or not os.path.exists(abs_image_path):
+        return None, ("Source scan image not found on server.", 404)
+
+    patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
+    patient_meta = {
+        "patientId": str(scan.patient_id or "Unknown"),
+        "patientName": patient.full_name if patient else "Unknown",
+        "age": str(patient.age) if patient and patient.age is not None else "N/A",
+        "gender": patient.gender if patient and patient.gender else "Not recorded",
+        "examDate": scan.exam_date or _utcnow().strftime("%Y-%m-%d"),
+        "doctorName": acting_username,
+    }
+
+    report_uid = f"scan_{scan.id}_{uuid.uuid4().hex[:8]}"
+    result = run_model(
+        abs_image_path,
+        patient_id=str(scan.patient_id or "Unknown"),
+        report_uid=report_uid,
+        model_mode=model_mode,
+        patient_meta=patient_meta,
+        output_dir=UPLOAD_DIR,
+    )
+
+    old_paths = [
+        scan.annotated_image_path,
+        scan.heatmap_image_path,
+        scan.composite_image_path,
+        scan.pdf_report_path,
+    ] + _collect_pathology_sidecars(scan)
+    for old_path in old_paths:
+        old_abs = _resolve_upload_path(old_path)
+        if old_abs and os.path.exists(old_abs):
+            try:
+                os.remove(old_abs)
+            except OSError:
+                pass
+
+    stored_detections = []
+    for det in result["detections"]:
+        d_copy = dict(det)
+        if d_copy.get("heatmapPath"):
+            d_copy["heatmapPath"] = _rel_path(d_copy["heatmapPath"])
+        if d_copy.get("annotatedPath"):
+            d_copy["annotatedPath"] = _rel_path(d_copy["annotatedPath"])
+        stored_detections.append(d_copy)
+
+    scan.ai_prediction = result["text"]
+    scan.primary_diagnosis = result["primaryDiagnosis"]
+    scan.confidence_score = result["confidenceScore"]
+    scan.detections_json = json.dumps(stored_detections)
+    scan.model_mode = result["modelMode"]
+    scan.device_used = result["device"]
+    scan.inference_ms = result["inferenceMs"]
+    scan.report_uid = report_uid
+    scan.annotated_image_path = _rel_path(result["annotatedPath"])
+    scan.heatmap_image_path = _rel_path(result["heatmapPath"])
+    scan.composite_image_path = _rel_path(result["compositePath"])
+    scan.pdf_report_path = _rel_path(result["pdfPath"])
+    scan.review_status = "pending"
+    scan.reviewed_by = None
+    scan.reviewer_notes = None
+    scan.reviewed_at = None
+    scan.timestamp = _utcnow()
+    db.session.commit()
+
+    payload = {
+        "scanId": scan.id,
+        "patientId": scan.patient_id,
+        "output": result["text"],
+        "detections": _public_detections(stored_detections, scan_id=scan.id),
+        "primaryDiagnosis": result["primaryDiagnosis"],
+        "confidenceScore": result["confidenceScore"],
+        "modelMode": result["modelMode"],
+        "modelLabel": result["modelLabel"],
+        "device": result["device"],
+        "inferenceMs": result["inferenceMs"],
+        "boxCount": result["boxCount"],
+        "localizationMethod": result["localizationMethod"],
+        "pdfUrl": f"/api/scans/{scan.id}/artifact/pdf",
+        "annotatedImage": _encode_image_data_url(result["annotatedPath"]),
+        "heatmapImage": _encode_image_data_url(result["heatmapPath"]),
+        "compositeImage": _encode_image_data_url(result["compositePath"]),
+        "timestamp": result["timestamp"],
+    }
+    return payload, None
+
+
+def _prune_jobs_locked():
+    if len(_JOBS) <= _MAX_JOBS:
+        return
+    ordered = sorted(_JOBS.items(), key=lambda kv: kv[1].get("createdAt", ""))
+    for key, _ in ordered[: len(_JOBS) - _MAX_JOBS]:
+        _JOBS.pop(key, None)
+
+
+def _run_inference_job(job_id, scan_id, model_mode, acting_username):
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        job["status"] = "running"
+        job["startedAt"] = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+    with app.app_context():
+        try:
+            payload, err = _execute_scan_inference(scan_id, model_mode, acting_username)
+            with _JOBS_LOCK:
+                if err:
+                    _JOBS[job_id]["status"] = "failed"
+                    _JOBS[job_id]["error"] = err[0]
+                else:
+                    # Keep job registry lightweight (omit redundant base64 strings from polled payload)
+                    _JOBS[job_id]["status"] = "completed"
+                    _JOBS[job_id]["result"] = {
+                        k: v for k, v in payload.items()
+                        if k not in ("annotatedImage", "heatmapImage", "compositeImage")
+                    }
+                _JOBS[job_id]["finishedAt"] = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        except Exception as exc:
+            db.session.rollback()
+            with _JOBS_LOCK:
+                _JOBS[job_id]["status"] = "failed"
+                _JOBS[job_id]["error"] = str(exc)
+                _JOBS[job_id]["finishedAt"] = _utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        finally:
+            db.session.remove()
+
+
 @app.route("/run-test", methods=["POST"])
 @token_required
 def run_test(current_user):
@@ -878,107 +1021,66 @@ def run_test(current_user):
         data = request.get_json(silent=True) or {}
         scan_id = data.get("scanId")
         model_mode = (data.get("modelMode") or "ensemble").strip().lower()
-
         if not scan_id:
             return jsonify({"error": "Missing scanId"}), 400
 
-        scan = db.session.get(ScanHistory, int(scan_id))
-        if not scan:
-            return jsonify({"error": "Scan not found"}), 404
-
-        abs_image_path = _resolve_upload_path(scan.image_path)
-        if not abs_image_path or not os.path.exists(abs_image_path):
-            return jsonify({"error": "Source scan image not found on server."}), 404
-
-        patient = db.session.get(Patient, scan.patient_id) if scan.patient_id else None
-        patient_meta = {
-            "patientId": str(scan.patient_id or "Unknown"),
-            "patientName": patient.full_name if patient else "Unknown",
-            "age": str(patient.age) if patient and patient.age is not None else "N/A",
-            "gender": patient.gender if patient and patient.gender else "Not recorded",
-            "examDate": scan.exam_date or _utcnow().strftime("%Y-%m-%d"),
-            "doctorName": current_user.username,
-        }
-
-        report_uid = f"scan_{scan.id}_{uuid.uuid4().hex[:8]}"
-        result = run_model(
-            abs_image_path,
-            patient_id=str(scan.patient_id or "Unknown"),
-            report_uid=report_uid,
-            model_mode=model_mode,
-            patient_meta=patient_meta,
-            output_dir=UPLOAD_DIR,
-        )
-
-        # Clean up previous report artifacts for this scan if re-run
-        old_paths = [
-            scan.annotated_image_path,
-            scan.heatmap_image_path,
-            scan.composite_image_path,
-            scan.pdf_report_path,
-        ] + _collect_pathology_sidecars(scan)
-        for old_path in old_paths:
-            old_abs = _resolve_upload_path(old_path)
-            if old_abs and os.path.exists(old_abs):
-                try:
-                    os.remove(old_abs)
-                except OSError:
-                    pass
-
-        stored_detections = []
-        for det in result["detections"]:
-            d_copy = dict(det)
-            if d_copy.get("heatmapPath"):
-                d_copy["heatmapPath"] = _rel_path(d_copy["heatmapPath"])
-            if d_copy.get("annotatedPath"):
-                d_copy["annotatedPath"] = _rel_path(d_copy["annotatedPath"])
-            stored_detections.append(d_copy)
-
-        scan.ai_prediction = result["text"]
-        scan.primary_diagnosis = result["primaryDiagnosis"]
-        scan.confidence_score = result["confidenceScore"]
-        scan.detections_json = json.dumps(stored_detections)
-        scan.model_mode = result["modelMode"]
-        scan.device_used = result["device"]
-        scan.inference_ms = result["inferenceMs"]
-        scan.report_uid = report_uid
-        scan.annotated_image_path = _rel_path(result["annotatedPath"])
-        scan.heatmap_image_path = _rel_path(result["heatmapPath"])
-        scan.composite_image_path = _rel_path(result["compositePath"])
-        scan.pdf_report_path = _rel_path(result["pdfPath"])
-        scan.review_status = "pending"
-        scan.reviewed_by = None
-        scan.reviewer_notes = None
-        scan.reviewed_at = None
-        scan.timestamp = _utcnow()
-        db.session.commit()
-
-        return (
-            jsonify(
-                {
-                    "scanId": scan.id,
-                    "output": result["text"],
-                    "detections": _public_detections(stored_detections, scan_id=scan.id),
-                    "primaryDiagnosis": result["primaryDiagnosis"],
-                    "confidenceScore": result["confidenceScore"],
-                    "modelMode": result["modelMode"],
-                    "modelLabel": result["modelLabel"],
-                    "device": result["device"],
-                    "inferenceMs": result["inferenceMs"],
-                    "boxCount": result["boxCount"],
-                    "localizationMethod": result["localizationMethod"],
-                    "pdfUrl": f"/api/scans/{scan.id}/artifact/pdf",
-                    "annotatedImage": _encode_image_data_url(result["annotatedPath"]),
-                    "heatmapImage": _encode_image_data_url(result["heatmapPath"]),
-                    "compositeImage": _encode_image_data_url(result["compositePath"]),
-                    "timestamp": result["timestamp"],
-                }
-            ),
-            200,
-        )
+        payload, err = _execute_scan_inference(scan_id, model_mode, current_user.username)
+        if err:
+            return jsonify({"error": err[0]}), err[1]
+        return jsonify(payload), 200
     except Exception as e:
         db.session.rollback()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/scans/<int:scan_id>/enqueue", methods=["POST"])
+@token_required
+def enqueue_scan(current_user, scan_id):
+    scan = db.session.get(ScanHistory, scan_id)
+    if not scan:
+        return jsonify({"error": "Scan not found"}), 404
+    abs_image_path = _resolve_upload_path(scan.image_path)
+    if not abs_image_path or not os.path.exists(abs_image_path):
+        return jsonify({"error": "Source scan image not found on server."}), 404
+
+    data = request.get_json(silent=True) or {}
+    model_mode = (data.get("modelMode") or "ensemble").strip().lower()
+    job_id = uuid.uuid4().hex[:12]
+    record = {
+        "jobId": job_id,
+        "scanId": scan_id,
+        "modelMode": model_mode,
+        "status": "queued",
+        "createdAt": _utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        "startedAt": None,
+        "finishedAt": None,
+        "result": None,
+        "error": None,
+    }
+    with _JOBS_LOCK:
+        _JOBS[job_id] = record
+        _prune_jobs_locked()
+
+    _JOB_EXECUTOR.submit(_run_inference_job, job_id, scan_id, model_mode, current_user.username)
+    return jsonify(record), 202
+
+
+@app.route("/api/jobs/<job_id>", methods=["GET"])
+@token_required
+def get_job_status(current_user, job_id):
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return jsonify({"error": "Job not found"}), 404
+        return jsonify(dict(job)), 200
+
+
+@app.route("/api/jobs", methods=["GET"])
+@token_required
+def list_jobs(current_user):
+    with _JOBS_LOCK:
+        ordered = sorted(_JOBS.values(), key=lambda j: j.get("createdAt", ""), reverse=True)[:20]
+        return jsonify([dict(j) for j in ordered]), 200
 
 
 @app.route("/api/scans/<int:scan_id>", methods=["GET"])

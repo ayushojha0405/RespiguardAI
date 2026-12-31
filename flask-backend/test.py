@@ -89,11 +89,50 @@ MODEL_SPECS = {
     },
 }
 
+DETECTOR_CLASS_MAPPING = {
+    "Nodule/Mass": "Nodule-Mass",
+    "Pleural effusion": "Pleural effusion",
+    "Pleural thickening": "Pleural thickening",
+    "Pulmonary fibrosis": "Pulmonary fibrosis",
+    "Cardiomegaly": "Cardiomegaly",
+    "Consolidation": "Consolidation",
+    "Infiltration": "Infiltration",
+    "Pneumothorax": "Pneumothorax",
+    "Atelectasis": "Atelectasis",
+    "Lung Opacity": "Lung Opacity",
+}
+
 MODELS = {}
 MODEL_ERRORS = {}
 SEG_MODEL = None
 SEG_TARGET_IDX = {}
 ENABLE_SEG_MASK = os.environ.get("RESPIGUARD_ENABLE_SEG_MASK", "true").lower() != "false"
+DETECTOR_MODEL = None
+SUPERVISED_DETECTOR_PATH = os.environ.get("SUPERVISED_DETECTOR_PATH", "").strip()
+SUPERVISED_DETECTOR_CONF = float(os.environ.get("SUPERVISED_DETECTOR_CONF", "0.25"))
+SUPERVISED_DETECTOR_IOU = float(os.environ.get("SUPERVISED_DETECTOR_IOU", "0.45"))
+
+
+def _load_supervised_detector():
+    """Lazily load an optional Ultralytics RT-DETR/YOLOv11 checkpoint when configured."""
+    global DETECTOR_MODEL
+    if not SUPERVISED_DETECTOR_PATH:
+        return
+    if not os.path.isfile(SUPERVISED_DETECTOR_PATH):
+        msg = f"Supervised detector checkpoint not found: {SUPERVISED_DETECTOR_PATH}"
+        MODEL_ERRORS["detector"] = msg
+        print(f"[RespiGuard] {msg}; falling back to Grad-CAM++ boxes.")
+        return
+    try:
+        import ultralytics
+
+        is_rtdetr = "rtdetr" in os.path.basename(SUPERVISED_DETECTOR_PATH).lower()
+        loader = ultralytics.RTDETR if is_rtdetr else ultralytics.YOLO
+        DETECTOR_MODEL = loader(SUPERVISED_DETECTOR_PATH)
+        print(f"[RespiGuard] Supervised detector ready: {os.path.basename(SUPERVISED_DETECTOR_PATH)}")
+    except Exception as exc:
+        MODEL_ERRORS["detector"] = str(exc)
+        print(f"[RespiGuard] Supervised detector unavailable ({exc}); falling back to Grad-CAM++ boxes.")
 
 
 def _load_models():
@@ -131,6 +170,8 @@ def _load_models():
             MODEL_ERRORS["pspnet_seg"] = str(exc)
             print(f"[RespiGuard] PSPNet unavailable ({exc}); will use elliptical thorax fallback.")
 
+    _load_supervised_detector()
+
 
 _load_models()
 
@@ -163,12 +204,28 @@ def _warmup_models():
 
 def get_model_status():
     loaded = list(MODELS.keys())
+    if DETECTOR_MODEL is not None:
+        det_status = "active"
+        loc_desc = (
+            f"Supervised detector ({os.path.basename(SUPERVISED_DETECTOR_PATH)}) "
+            "+ thorax-masked Grad-CAM++ heatmaps"
+        )
+    elif SUPERVISED_DETECTOR_PATH:
+        det_status = "unavailable"
+        loc_desc = "Thorax-masked Grad-CAM++ heatmaps & contour bounding boxes"
+    else:
+        det_status = "not_configured"
+        loc_desc = "Thorax-masked Grad-CAM++ heatmaps & contour bounding boxes"
     return {
         "device": DEVICE.type,
         "deviceName": DEVICE_NAME,
         "cudaAvailable": torch.cuda.is_available(),
         "loadedModels": loaded,
         "thoraxSegmentation": "pspnet" if SEG_MODEL is not None else "elliptical_fallback",
+        "supervisedDetector": det_status,
+        "supervisedDetectorCheckpoint": (
+            os.path.basename(SUPERVISED_DETECTOR_PATH) if DETECTOR_MODEL is not None else None
+        ),
         "errors": MODEL_ERRORS,
         "defaultMode": "ensemble" if len(loaded) == 2 else (loaded[0] if loaded else "unavailable"),
         "availableModes": [
@@ -176,7 +233,7 @@ def get_model_status():
             {"id": "resnet50", "label": "ResNet-50 (512x512, high-res)", "available": "resnet50" in MODELS},
             {"id": "densenet121", "label": "DenseNet-121 (224x224, baseline)", "available": "densenet121" in MODELS},
         ],
-        "localizationMethod": "Thorax-masked Grad-CAM++ heatmaps & contour bounding boxes",
+        "localizationMethod": loc_desc,
         "pathologiesCount": 18,
     }
 
@@ -620,6 +677,73 @@ def _slugify_disease(name):
     return re.sub(r"[^a-z0-9]+", "_", str(name).lower()).strip("_") or "finding"
 
 
+def _format_detector_boxes(xyxy_rows, cls_ids, confs, names, orig_hw, max_per_disease=3):
+    """Normalize Ultralytics box outputs into RespiGuard's per-disease box dictionary."""
+    orig_h, orig_w = orig_hw
+    img_area = float(max(1, orig_h * orig_w))
+    grouped = {}
+    for coords, cls_id, score in zip(xyxy_rows, cls_ids, confs):
+        x1 = int(max(0, min(orig_w - 1, round(float(coords[0])))))
+        y1 = int(max(0, min(orig_h - 1, round(float(coords[1])))))
+        x2 = int(max(0, min(orig_w - 1, round(float(coords[2])))))
+        y2 = int(max(0, min(orig_h - 1, round(float(coords[3])))))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        raw_name = names.get(int(cls_id), str(cls_id)) if isinstance(names, dict) else names[int(cls_id)]
+        disease = DETECTOR_CLASS_MAPPING.get(raw_name, raw_name)
+        score_f = float(score)
+        box = {
+            "x1": x1,
+            "y1": y1,
+            "x2": x2,
+            "y2": y2,
+            "areaPct": round(((x2 - x1) * (y2 - y1)) / img_area * 100.0, 2),
+            "peakScore": round(score_f, 3),
+            "source": "supervised_detector",
+        }
+        grouped.setdefault(disease, []).append(box)
+    for disease, items in grouped.items():
+        items.sort(key=lambda b: b["peakScore"], reverse=True)
+        grouped[disease] = items[:max_per_disease]
+    return grouped
+
+
+def _run_supervised_detector(image_path, orig_hw, detector=None, conf=None, iou=None):
+    """Run optional supervised RT-DETR/YOLOv11 detector; returns {} when unavailable or on error."""
+    model = detector if detector is not None else DETECTOR_MODEL
+    if model is None:
+        return {}
+    try:
+        results = model.predict(
+            source=image_path,
+            conf=SUPERVISED_DETECTOR_CONF if conf is None else conf,
+            iou=SUPERVISED_DETECTOR_IOU if iou is None else iou,
+            verbose=False,
+        )
+        if not results:
+            return {}
+        res = results[0]
+        boxes = getattr(res, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return {}
+        xyxy = boxes.xyxy.cpu().numpy() if hasattr(boxes.xyxy, "cpu") else np.asarray(boxes.xyxy)
+        cls_ids = boxes.cls.cpu().numpy() if hasattr(boxes.cls, "cpu") else np.asarray(boxes.cls)
+        confs = boxes.conf.cpu().numpy() if hasattr(boxes.conf, "cpu") else np.asarray(boxes.conf)
+        names = getattr(res, "names", None) or getattr(model, "names", {})
+        return _format_detector_boxes(xyxy, cls_ids, confs, names, orig_hw)
+    except Exception as exc:
+        print(f"[RespiGuard] Supervised detector inference failed ({exc}); using Grad-CAM++ boxes.")
+        return {}
+
+
+def _merge_detection_boxes(gradcam_boxes, supervised_by_disease, disease):
+    """Prefer supervised detector boxes for a pathology when present; else keep Grad-CAM++ boxes."""
+    sup = (supervised_by_disease or {}).get(disease)
+    if sup:
+        return sup, "supervised_detector"
+    return gradcam_boxes, "gradcam_pp"
+
+
 def _apply_heatmap_overlay(base_disp_bgr, cam, disp_w, disp_h):
     overlay = base_disp_bgr.copy()
     if cam is not None and float(cam.max()) > 0.01:
@@ -802,14 +926,17 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
         per_pathology_cams = {}
         detections = []
 
-        # Run thorax segmentation only when at least 1 pathology is selected (zero overhead on clear scans)
+        # Run thorax segmentation & optional supervised detector only when >=1 pathology is selected
         if selected:
             thorax_mask, mask_source = _compute_thorax_mask_work(
                 image_path, tensors, work_hw, crop_box, work_scale
             )
+            supervised_by_disease = _run_supervised_detector(image_path, orig_hw)
         else:
             thorax_mask, mask_source = None, "none"
+            supervised_by_disease = {}
 
+        used_supervised = False
         for det in selected:
             cam_parts = []
             cam_weights = []
@@ -831,12 +958,16 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
                 cmax = float(fused_cam.max())
                 if cmax > 1e-6:
                     fused_cam /= cmax
-                boxes = _extract_bounding_boxes(fused_cam, orig_hw=orig_hw, max_boxes=2)
+                gradcam_boxes = _extract_bounding_boxes(fused_cam, orig_hw=orig_hw, max_boxes=2)
                 per_pathology_cams[det["disease"]] = fused_cam
                 # Weight into global heatmap by confidence so dominant pathologies lead visually
                 combined_cam = np.maximum(combined_cam, fused_cam * min(1.0, det["confidence"] + 0.15))
             else:
-                boxes = []
+                gradcam_boxes = []
+
+            boxes, box_source = _merge_detection_boxes(gradcam_boxes, supervised_by_disease, det["disease"])
+            if box_source == "supervised_detector":
+                used_supervised = True
 
             detections.append(
                 {
@@ -847,6 +978,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
                     "location": get_anatomical_location(det["disease"]),
                     "modelScores": det["modelScores"],
                     "bboxes": boxes,
+                    "boxSource": box_source,
                     "recommendations": get_disease_recommendations(det["disease"]),
                 }
             )
@@ -858,6 +990,10 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     mask_tag = "PSPNet thorax-masked" if mask_source == "pspnet" else "elliptical thorax-masked" if mask_source == "elliptical_fallback" else "unmasked"
+    if used_supervised:
+        loc_method = f"Supervised detector ({os.path.basename(SUPERVISED_DETECTOR_PATH)}) + Grad-CAM++ ({mask_tag})"
+    else:
+        loc_method = f"Grad-CAM++ ({mask_tag}, weakly-supervised)"
     return {
         "detections": detections,
         "combinedHeatmap": combined_cam,
@@ -867,7 +1003,7 @@ def predict_disease(image_path, model_mode="ensemble", confidence_threshold=0.5,
         "device": DEVICE_NAME,
         "inferenceMs": elapsed_ms,
         "maskSource": mask_source,
-        "localizationMethod": f"Grad-CAM++ ({mask_tag}, weakly-supervised)",
+        "localizationMethod": loc_method,
     }
 
 

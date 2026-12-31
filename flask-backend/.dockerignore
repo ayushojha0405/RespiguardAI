@@ -1,0 +1,11 @@
+venv
+__pycache__
+*.pyc
+*.db
+*.pth
+.env
+temp_images
+vindr_images/images
+vindr_images/*.zip
+eval_outputs
+tests

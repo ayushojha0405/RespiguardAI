@@ -1,0 +1,54 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-respiguard}
+      POSTGRES_USER: ${POSTGRES_USER:-respiguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-respiguard-change-me}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-respiguard}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./flask-backend
+      dockerfile: Dockerfile
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-respiguard}:${POSTGRES_PASSWORD:-respiguard-change-me}@db:5432/${POSTGRES_DB:-respiguard}
+      RESPIGUARD_SECRET_KEY: ${RESPIGUARD_SECRET_KEY:-change-me-to-a-long-random-32-byte-secret-in-prod}
+      RESPIGUARD_ENABLE_SEG_MASK: ${RESPIGUARD_ENABLE_SEG_MASK:-true}
+      LOGIN_RATE_LIMIT: ${LOGIN_RATE_LIMIT:-10 per minute}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+    ports:
+      - "5000:5000"
+    volumes:
+      - upload_data:/app/temp_images
+      - xrv_cache:/root/.torchxrayvision
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        VITE_API_BASE: ${VITE_API_BASE:-http://localhost:5000}
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3000:80"
+
+volumes:
+  pg_data:
+  upload_data:
+  xrv_cache:

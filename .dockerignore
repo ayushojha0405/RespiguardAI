@@ -1,0 +1,15 @@
+node_modules
+dist
+build
+.git
+.github
+flask-backend/venv
+flask-backend/vindr_images/images
+flask-backend/vindr_images/*.zip
+flask-backend/temp_images
+flask-backend/*.db
+flask-backend/*.pth
+flask-backend/.env
+.env
+__pycache__
+*.pyc
